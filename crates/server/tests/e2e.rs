@@ -646,3 +646,273 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn batch_atomic_transactions_dry_run_and_revisions() {
+    let mut mcp = Mcp::start();
+    let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
+    for needle in [
+        "headless",
+        concat!("bridge ", env!("CARGO_PKG_VERSION")),
+        "capabilities: batch, revisions",
+        "exec policy guarded",
+    ] {
+        assert!(
+            launched.text.contains(needle),
+            "{needle}: {}",
+            launched.text
+        );
+    }
+    assert_eq!(launched.data["headless"], true, "{}", launched.data);
+    assert_eq!(
+        launched.data["capabilities"],
+        json!(["batch", "revisions"]),
+        "{}",
+        launched.data
+    );
+    let pid = launched.data["pid"]
+        .as_u64()
+        .expect("pid in structured content");
+    let listed = mcp.ok("session", json!({"action": "list"}));
+    assert!(
+        listed.text.contains(&format!("* pid {pid} |"))
+            && listed.text.contains("capabilities: batch, revisions"),
+        "{}",
+        listed.text
+    );
+    assert_eq!(listed.data["active_pid"], pid, "{}", listed.data);
+
+    let revision = |mcp: &mut Mcp| -> u64 {
+        let info = mcp.ok("file", json!({}));
+        let r = info.data["revision"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no revision in {}", info.data));
+        assert!(
+            info.text.contains(&format!("revision: {r}")),
+            "{}",
+            info.text
+        );
+        r
+    };
+    let names = |mcp: &mut Mcp| -> String {
+        mcp.ok(
+            "exec",
+            json!({"code": "sorted(o.name for o in D.objects if o.name.startswith('E2EB_'))", "read_only": true}),
+        )
+        .text
+    };
+    let r0 = revision(&mut mcp);
+    let scene = mcp.ok("scene", json!({}));
+    assert!(
+        scene.text.contains(&format!("revision: {r0}")),
+        "{}",
+        scene.text
+    );
+
+    let steps = json!([
+        {"id": "a", "op": "object", "args": {"action": "create", "kind": "cube", "name": "E2EB_A", "location": [0, 0, 1]}},
+        {"id": "b", "op": "object", "args": {"action": "create", "kind": "sphere", "name": "E2EB_B", "location": [3, 0, 1]}},
+        {"id": "paint", "op": "material", "args": {"name": "E2EB_Mat", "base_color": [0.8, 0.2, 0.1], "objects": ["E2EB_A", "E2EB_B"]}},
+        {"id": "move", "op": "object", "args": {"action": "transform", "objects": ["E2EB_B"], "location": [3, 2, 1], "rotation": [0, 0, 45]}},
+        {"id": "look", "op": "scene", "args": {"name": "E2EB_*"}}
+    ]);
+
+    // A dry run checks every step and changes nothing.
+    let dry = mcp.ok("batch", json!({"steps": steps, "dry_run": true}));
+    assert_eq!(dry.data["dry_run"], true, "{}", dry.data);
+    assert_eq!(dry.data["committed"], false, "{}", dry.data);
+    assert_eq!(dry.data["revision_before"], r0, "{}", dry.data);
+    assert_eq!(dry.data["revision_after"], r0, "{}", dry.data);
+    let results = dry.data["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|r| r["ok"] == true), "{}", dry.data);
+    assert_eq!(results[3]["id"], "move");
+    assert!(dry.text.contains("valid, reads only"), "{}", dry.text);
+    assert_eq!(names(&mut mcp).trim(), "=> []");
+    assert_eq!(revision(&mut mcp), r0);
+
+    // A dry run also reports every invalid step, by index.
+    let invalid = mcp.call(
+        "batch",
+        json!({"dry_run": true, "steps": [
+            {"op": "object", "args": {"action": "explode"}},
+            {"op": "scene", "args": {}},
+            {"op": "render", "args": {}},
+            {"op": "batch", "args": {"steps": []}},
+            {"op": "exec", "args": {"code": "def broken(:"}}
+        ]}),
+    );
+    for needle in [
+        "4 of 5 step(s)",
+        "[0] object: bad arguments",
+        "[2] render",
+        "another batch",
+        "[4] exec",
+    ] {
+        assert!(
+            invalid.error && invalid.text.contains(needle),
+            "{needle}: {}",
+            invalid.text
+        );
+    }
+
+    // One call creates both objects, the material and the transform.
+    let done = mcp.ok(
+        "batch",
+        json!({"steps": steps, "expected_revision": r0, "label": "E2E batch"}),
+    );
+    assert_eq!(done.data["committed"], true, "{}", done.data);
+    assert_eq!(done.data["atomic"], true, "{}", done.data);
+    let r1 = done.data["revision_after"].as_u64().unwrap();
+    assert_eq!(done.data["revision_before"], r0);
+    assert!(r1 > r0, "{}", done.data);
+    assert_eq!(revision(&mut mcp), r1);
+    let results = done.data["results"].as_array().unwrap();
+    assert!(results.iter().all(|r| r["ok"] == true), "{}", done.data);
+    assert!(
+        results[4]["text"].as_str().unwrap().contains("E2EB_B"),
+        "{}",
+        done.data
+    );
+    for needle in ["Batch committed: 5 step(s)", "+ E2EB_A", "+ E2EB_B"] {
+        assert!(done.text.contains(needle), "{needle}: {}", done.text);
+    }
+    let state = mcp.ok(
+        "exec",
+        json!({"code": "b = D.objects['E2EB_B']\n(sorted(o.name for o in D.objects if o.name.startswith('E2EB_')), [s.material.name for s in D.objects['E2EB_A'].material_slots], [s.material.name for s in b.material_slots], tuple(round(v, 3) for v in b.location), round(math.degrees(b.rotation_euler.z), 3))", "read_only": true}),
+    );
+    assert!(
+        state.text.contains(
+            "=> (['E2EB_A', 'E2EB_B'], ['E2EB_Mat'], ['E2EB_Mat'], (3.0, 2.0, 1.0), 45.0)"
+        ),
+        "{}",
+        state.text
+    );
+
+    // ONE undo takes back the whole batch.
+    let undone = mcp.ok("undo", json!({}));
+    assert!(
+        undone.text.contains("Undid 1")
+            && undone.text.contains("- E2EB_A")
+            && undone.text.contains("- E2EB_B"),
+        "{}",
+        undone.text
+    );
+    let gone = mcp.ok(
+        "exec",
+        json!({"code": "([o.name for o in D.objects if o.name.startswith('E2EB_')], 'E2EB_Mat' in D.materials)", "read_only": true}),
+    );
+    assert!(gone.text.contains("=> ([], False)"), "{}", gone.text);
+    let r2 = revision(&mut mcp);
+    assert!(r2 > r1, "undo is a change too: {r1} -> {r2}");
+
+    // A stale revision is refused before anything runs.
+    let stale = mcp.call(
+        "batch",
+        json!({"expected_revision": r1, "steps": [
+            {"op": "object", "args": {"action": "create", "kind": "cube", "name": "E2EB_Conflict"}}
+        ]}),
+    );
+    assert!(
+        stale.error
+            && stale
+                .text
+                .contains(&format!("revision conflict: expected {r1}, current {r2}")),
+        "{}",
+        stale.text
+    );
+    assert_eq!(names(&mut mcp).trim(), "=> []");
+    assert_eq!(revision(&mut mcp), r2);
+
+    // A step that fails after another one changed the scene rolls back both.
+    let failed = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"id": "make", "op": "object", "args": {"action": "create", "kind": "cube", "name": "E2EB_Rollback"}},
+            {"id": "break", "op": "set", "args": {"target": "object:E2EB_Missing", "values": {"location": [1, 2, 3]}}}
+        ]}),
+    );
+    for needle in [
+        "Batch step [1] set (break) of 2 failed",
+        "E2EB_Missing",
+        "[0] object (make): ok",
+        "The whole batch was rolled back",
+    ] {
+        assert!(
+            failed.error && failed.text.contains(needle),
+            "{needle}: {}",
+            failed.text
+        );
+    }
+    assert_eq!(names(&mut mcp).trim(), "=> []");
+    assert_eq!(revision(&mut mcp), r2);
+    // A failing script rolls back the steps before it as well.
+    let script = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"op": "object", "args": {"action": "create", "kind": "empty", "name": "E2EB_Empty"}},
+            {"op": "exec", "args": {"code": "D.objects['E2EB_Empty'].location.z = 9\nraise RuntimeError('batch boom')"}}
+        ]}),
+    );
+    assert!(
+        script.error && script.text.contains("batch boom") && script.text.contains("rolled back"),
+        "{}",
+        script.text
+    );
+    assert_eq!(names(&mut mcp).trim(), "=> []");
+
+    // Not atomic: each step stands alone and a failure does not stop the rest.
+    let loose = mcp.ok(
+        "batch",
+        json!({"atomic": false, "steps": [
+            {"op": "object", "args": {"action": "create", "kind": "cube", "name": "E2EB_Loose"}},
+            {"op": "set", "args": {"target": "object:E2EB_Missing", "values": {"hide_render": true}}},
+            {"op": "object", "args": {"action": "transform", "objects": ["E2EB_Loose"], "location": [0, 0, 5]}}
+        ]}),
+    );
+    assert_eq!(loose.data["committed"], false, "{}", loose.data);
+    let oks: Vec<bool> = loose.data["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, [true, false, true], "{}", loose.data);
+    assert!(
+        loose.text.contains("2 succeeded, 1 failed"),
+        "{}",
+        loose.text
+    );
+    assert_eq!(names(&mut mcp).trim(), "=> ['E2EB_Loose']");
+    assert!(revision(&mut mcp) > r2);
+
+    // A read-only server can validate a batch but not change the scene with one.
+    let pid_arg = pid.to_string();
+    let mut read_only = Mcp::start_with(&["--read-only", "--pid", &pid_arg]);
+    let refused = read_only.call(
+        "batch",
+        json!({"steps": [{"op": "object", "args": {"action": "delete", "objects": ["E2EB_Loose"]}}]}),
+    );
+    assert!(
+        refused.error && refused.text.contains("read-only"),
+        "{}",
+        refused.text
+    );
+    let reads = read_only.ok(
+        "batch",
+        json!({"steps": [{"op": "measure", "args": {"objects": ["E2EB_Loose"]}}, {"op": "file", "args": {}}]}),
+    );
+    assert!(
+        reads.text.contains("only read") && reads.data["committed"] == true,
+        "{}",
+        reads.text
+    );
+    drop(read_only);
+
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["E2EB_Loose"]}),
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}

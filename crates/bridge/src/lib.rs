@@ -63,6 +63,10 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        capabilities: bmcp_proto::BRIDGE_CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
     };
     std::fs::write(
         &info_path,

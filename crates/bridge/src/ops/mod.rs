@@ -1,6 +1,7 @@
 pub mod animate;
 pub mod asset;
 pub mod bake;
+pub mod batch;
 pub mod check;
 pub mod docs;
 pub mod exec;
@@ -25,12 +26,12 @@ use crate::error::{OpErr, OpResult};
 use crate::px::{Px, bpy};
 use crate::transport::Job;
 use crate::{ctx, prof, runtime, snapshot};
-use bmcp_proto::{Op, Reply};
+use bmcp_proto::{AnimateAction, MaterialAction, NodesAction, Op, Reply};
 use pyo3::prelude::*;
 
 /// Runs a scene-changing operation as one undo step, rolls it back if it
 /// fails, and appends what changed to the reply.
-fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpResult {
+pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpResult {
     let before = snapshot::take(py)?;
     prof::mark("snapshot");
     let ov = ctx::enter(py)?;
@@ -40,7 +41,7 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
     prof::mark("op");
     let outcome = match result {
         Ok(reply) => {
-            runtime::set_dirty(true);
+            runtime::scene_changed();
             let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
             prof::mark("update");
             ctx::undo_push(py, &format!("MCP: {label}"));
@@ -50,7 +51,7 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
         Err(e) => {
             let rolled_back = ctx::rollback(py);
             if !rolled_back {
-                runtime::set_dirty(true);
+                runtime::scene_changed();
             }
             let mut failure = e.into_failure(py);
             failure.message.push_str(if rolled_back {
@@ -72,7 +73,45 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
 }
 
 pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
-    match &job.op {
+    run_op(py, job, &job.op)
+}
+
+/// Runs one operation the way a call of its own would: as a transaction
+/// when it changes the scene.
+pub fn run_op(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
+    match op {
+        Op::Batch(a) => batch::run(py, job, a),
+        op => match undo_label(op) {
+            Some(label) => transaction(py, label, || run_body(py, job, op)),
+            None => run_body(py, job, op),
+        },
+    }
+}
+
+/// The undo step name of operations that run as a transaction; None for
+/// those that only read or manage the undo history themselves.
+fn undo_label(op: &Op) -> Option<&'static str> {
+    Some(match op {
+        Op::MeshSet(_) => "mesh_set",
+        Op::Nodes(a) if matches!(a.action, NodesAction::Apply) => "nodes",
+        Op::Import(_) => "import",
+        Op::Asset(_) => "asset",
+        Op::Object(_) => "object",
+        Op::Set(_) => "set",
+        Op::Modifier(_) => "modifier",
+        Op::Material(a) if !matches!(a.action, MaterialAction::List) => "material",
+        Op::MeshEdit(_) => "mesh_edit",
+        Op::Uv(_) => "uv",
+        Op::Bake(_) => "bake",
+        Op::Animate(a) if !matches!(a.action, AnimateAction::Get) => "animate",
+        Op::Stage(_) => "stage",
+        _ => return None,
+    })
+}
+
+/// The work of an operation without the transaction around it.
+pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
+    match op {
         Op::Ping => Ok(Reply::text("pong")),
         Op::Shutdown => Ok(Reply::text("shutting down")),
         Op::Exec(a) => exec::run(py, job, a),
@@ -82,35 +121,31 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
         Op::Look(a) => look::run(py, a),
         Op::Render(a) => render::run(py, job, a),
         Op::MeshGet(a) => mesh::get(py, a),
-        Op::MeshSet(a) => transaction(py, "mesh_set", || mesh::set(py, a)),
+        Op::MeshSet(a) => mesh::set(py, a),
         Op::Check(a) => check::run(py, a),
-        Op::Nodes(a) if matches!(a.action, bmcp_proto::NodesAction::Apply) => {
-            transaction(py, "nodes", || nodes::run(py, a))
-        }
         Op::Nodes(a) => nodes::run(py, a),
         Op::Export(a) => io::export(py, a),
-        Op::Import(a) => transaction(py, "import", || io::import(py, a)),
+        Op::Import(a) => io::import(py, a),
         Op::File(a) => io::file(py, a),
         Op::Undo(a) => io::undo(py, a),
-        Op::Asset(a) => transaction(py, "asset", || asset::run(py, a)),
-        Op::Object(a) => transaction(py, "object", || object::run(py, a)),
-        Op::Set(a) => transaction(py, "set", || set::run(py, a)),
-        Op::Modifier(a) => transaction(py, "modifier", || modifier::run(py, a)),
-        Op::Material(a) if matches!(a.action, bmcp_proto::MaterialAction::List) => {
-            material::run(py, a)
-        }
-        Op::Material(a) => transaction(py, "material", || material::run(py, a)),
-        Op::MeshEdit(a) => transaction(py, "mesh_edit", || mesh_edit::run(py, a)),
-        Op::Uv(a) => transaction(py, "uv", || uv::run(py, a)),
-        Op::Bake(a) => transaction(py, "bake", || bake::run(py, a)),
-        Op::Animate(a) if matches!(a.action, bmcp_proto::AnimateAction::Get) => animate::run(py, a),
-        Op::Animate(a) => transaction(py, "animate", || animate::run(py, a)),
-        Op::Stage(a) => transaction(py, "stage", || stage::run(py, a)),
+        Op::Asset(a) => asset::run(py, a),
+        Op::Object(a) => object::run(py, a),
+        Op::Set(a) => set::run(py, a),
+        Op::Modifier(a) => modifier::run(py, a),
+        Op::Material(a) => material::run(py, a),
+        Op::MeshEdit(a) => mesh_edit::run(py, a),
+        Op::Uv(a) => uv::run(py, a),
+        Op::Bake(a) => bake::run(py, a),
+        Op::Animate(a) => animate::run(py, a),
+        Op::Stage(a) => stage::run(py, a),
         Op::Measure(a) => {
             let ov = ctx::enter(py)?;
             let result = measure::run(py, a);
             ov.exit();
             result
         }
+        Op::Batch(_) => Err(crate::error::invalid(
+            "a batch cannot contain another batch",
+        )),
     }
 }

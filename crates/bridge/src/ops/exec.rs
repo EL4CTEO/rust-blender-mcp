@@ -103,6 +103,42 @@ impl Drop for Capture<'_> {
     }
 }
 
+/// What run refuses before executing anything: the policy, the timeout, a
+/// syntax error, and under the guarded policy a forbidden construct. Lets a
+/// batch reject a script without running it.
+pub fn precheck(py: Python<'_>, job: &Job, a: &ExecArgs) -> Result<(), OpErr> {
+    if job.conn.policy == ExecPolicy::Off {
+        return Err(denied(
+            "Python execution is disabled (server started with --exec off).",
+        ));
+    }
+    if Duration::try_from_secs_f64(a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S)).is_err() {
+        return Err(invalid(
+            "timeout_s must be a non-negative number of seconds within the supported duration",
+        ));
+    }
+    let tree = match py
+        .import("ast")?
+        .call_method1("parse", (&a.code, "<mcp:check>"))
+    {
+        Ok(t) => t,
+        Err(e) => {
+            let only = py
+                .import("traceback")?
+                .getattr("format_exception_only")?
+                .call1((e.value(py),))?;
+            let text = only.extract::<Vec<String>>()?.concat();
+            return Err(invalid(text.trim_end().to_string()));
+        }
+    };
+    if job.conn.policy == ExecPolicy::Guarded
+        && let Err(msg) = guard::check(py, &tree)?
+    {
+        return Err(denied(msg));
+    }
+    Ok(())
+}
+
 pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     let policy = job.conn.policy;
     if policy == ExecPolicy::Off {
@@ -190,7 +226,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     if !a.read_only {
         match &outcome {
             Ok(_) => {
-                runtime::set_dirty(true);
+                runtime::scene_changed();
                 let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
                 crate::prof::mark("update");
                 ctx::undo_push(py, &format!("MCP: {label}"));
@@ -199,7 +235,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
             Err(_) => {
                 rolled_back = ctx::rollback(py);
                 if !rolled_back {
-                    runtime::set_dirty(true);
+                    runtime::scene_changed();
                 }
             }
         }

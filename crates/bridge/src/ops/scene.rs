@@ -169,7 +169,7 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         num(scene.path("unit_settings.scale_length")?.extract::<f64>()?),
     ));
     out.push_str(&format!(
-        "file {}{}\n",
+        "file {}{} | revision: {}\n",
         if file.is_empty() {
             "<unsaved>".to_string()
         } else {
@@ -179,7 +179,8 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
             " (unsaved changes)"
         } else {
             ""
-        }
+        },
+        crate::runtime::revision()
     ));
     let view_layer = context.g("view_layer")?;
     let active = view_layer.path("objects.active")?;

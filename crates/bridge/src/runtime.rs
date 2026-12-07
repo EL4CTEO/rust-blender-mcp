@@ -98,6 +98,26 @@ pub fn set_dirty(dirty: bool) {
     DIRTY.store(dirty, Ordering::SeqCst);
 }
 
+/// Scene revision: goes up by one each time a call through the bridge
+/// changes the scene (and when a file is opened or started), never down.
+/// Changes made by hand in Blender's interface are not counted.
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::SeqCst)
+}
+
+/// Records that the scene changed: a new revision, and unsaved changes.
+pub fn scene_changed() -> u64 {
+    set_dirty(true);
+    bump_revision()
+}
+
+/// A new revision without touching the unsaved flag (a file was loaded).
+pub fn bump_revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 pub fn is_dirty(py: Python<'_>) -> bool {
     let bpy = match py.import("bpy") {
         Ok(b) => b,
@@ -159,6 +179,9 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
                 r.map(|mut reply| {
                     if let Some(t) = timing {
                         reply.text.push_str(&format!("\n{t}\n"));
+                    }
+                    if let Some(serde_json::Value::Object(data)) = &mut reply.data {
+                        data.entry("revision").or_insert(revision().into());
                     }
                     reply
                 })

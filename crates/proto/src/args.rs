@@ -34,6 +34,7 @@ pub enum Op {
     Animate(AnimateArgs),
     Stage(StageArgs),
     Measure(MeasureArgs),
+    Batch(BatchArgs),
 }
 
 impl Op {
@@ -66,6 +67,7 @@ impl Op {
             Op::Animate(_) => "animate",
             Op::Stage(_) => "stage",
             Op::Measure(_) => "measure",
+            Op::Batch(_) => "batch",
         }
     }
 
@@ -88,6 +90,15 @@ impl Op {
             Op::Exec(a) => !a.read_only,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
             Op::File(a) => !matches!(a.action, FileAction::Info),
+            // A step that does not parse is rejected before anything runs,
+            // but count it as a change so read-only mode never lets it through.
+            Op::Batch(a) => {
+                !a.dry_run
+                    && a.steps.iter().any(|s| match s.to_op() {
+                        Ok(op) => op.mutates(),
+                        Err(_) => true,
+                    })
+            }
             Op::Render(_)
             | Op::MeshSet(_)
             | Op::Export(_)
@@ -993,4 +1004,195 @@ pub struct MeasureArgs {
     /// For raycast. Default straight down.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
+}
+
+/// Tools that can be steps of a batch.
+pub const BATCH_OPS: &[&str] = &[
+    "object",
+    "set",
+    "modifier",
+    "material",
+    "mesh_edit",
+    "mesh_set",
+    "nodes",
+    "uv",
+    "animate",
+    "stage",
+    "scene",
+    "inspect",
+    "measure",
+    "check",
+    "mesh_get",
+    "file",
+    "import",
+    "export",
+    "exec",
+];
+
+/// Most steps one batch may hold.
+pub const MAX_BATCH_STEPS: usize = 200;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BatchStep {
+    /// The tool this step calls: object, set, modifier, material, mesh_edit,
+    /// mesh_set, nodes, uv, animate, stage, scene, inspect, measure, check,
+    /// mesh_get, file, import, export or exec.
+    pub op: String,
+    /// The arguments of that tool, exactly as it takes them on its own.
+    #[serde(default)]
+    pub args: Map<String, Value>,
+    /// Optional label echoed back in this step's result.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+impl BatchStep {
+    /// The typed operation this step stands for, or why it cannot run.
+    pub fn to_op(&self) -> Result<Op, String> {
+        fn parse<T: serde::de::DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
+            serde_json::from_value(Value::Object(args.clone()))
+                .map_err(|e| format!("bad arguments: {e}"))
+        }
+        let a = &self.args;
+        Ok(match self.op.as_str() {
+            "object" => Op::Object(parse(a)?),
+            "set" => Op::Set(parse(a)?),
+            "modifier" => Op::Modifier(parse(a)?),
+            "material" => Op::Material(parse(a)?),
+            "mesh_edit" => Op::MeshEdit(parse(a)?),
+            "mesh_set" => Op::MeshSet(parse(a)?),
+            "nodes" => Op::Nodes(parse(a)?),
+            "uv" => Op::Uv(parse(a)?),
+            "animate" => Op::Animate(parse(a)?),
+            "stage" => Op::Stage(parse(a)?),
+            "scene" => Op::Scene(parse(a)?),
+            "inspect" => Op::Inspect(parse(a)?),
+            "measure" => Op::Measure(parse(a)?),
+            "check" => Op::Check(parse(a)?),
+            "mesh_get" => Op::MeshGet(parse(a)?),
+            "file" => Op::File(parse(a)?),
+            "import" => Op::Import(parse(a)?),
+            "export" => Op::Export(parse(a)?),
+            "exec" => Op::Exec(parse(a)?),
+            "batch" => return Err("a batch cannot contain another batch".into()),
+            other => {
+                return Err(format!(
+                    "'{other}' cannot run in a batch. Steps can be: {}",
+                    BATCH_OPS.join(", ")
+                ));
+            }
+        })
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BatchArgs {
+    /// The calls to make, in order (1 to 200).
+    pub steps: Vec<BatchStep>,
+    /// The scene revision the batch was planned against, as scene and file
+    /// info report it. If the scene has changed since, nothing runs.
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    /// All or nothing (default true): the steps form one undo step, and if
+    /// one fails every change is rolled back. With false each step is its own
+    /// undo step and a failed step does not stop the ones after it. Files
+    /// written by export or file save are not undone either way.
+    #[serde(default = "yes")]
+    pub atomic: bool,
+    /// Only check that every step names a supported tool with valid
+    /// arguments and is allowed; nothing runs.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Name of the undo step.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl Default for BatchArgs {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            expected_revision: None,
+            atomic: true,
+            dry_run: false,
+            label: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn step(op: &str, args: Value) -> BatchStep {
+        BatchStep {
+            op: op.into(),
+            args: args.as_object().cloned().unwrap_or_default(),
+            id: None,
+        }
+    }
+
+    #[test]
+    fn batch_defaults_to_atomic() {
+        let a: BatchArgs = serde_json::from_value(json!({"steps": []})).unwrap();
+        assert!(a.atomic && !a.dry_run && a.expected_revision.is_none());
+        assert!(BatchArgs::default().atomic);
+    }
+
+    #[test]
+    fn batch_steps_parse_into_typed_ops() {
+        let op = step("object", json!({"action": "create", "kind": "cube"}))
+            .to_op()
+            .unwrap();
+        assert!(matches!(op, Op::Object(ref a) if a.kind.as_deref() == Some("cube")));
+        assert!(op.mutates());
+        let read = step("scene", json!({})).to_op().unwrap();
+        assert!(!read.mutates());
+
+        let bad = step("object", json!({"action": "explode"})).to_op();
+        assert!(bad.unwrap_err().contains("bad arguments"));
+        let missing = step("set", json!({"target": "scene"})).to_op();
+        assert!(missing.unwrap_err().contains("values"));
+        assert!(
+            step("batch", json!({}))
+                .to_op()
+                .unwrap_err()
+                .contains("another batch")
+        );
+        assert!(
+            step("render", json!({}))
+                .to_op()
+                .unwrap_err()
+                .contains("Steps can be")
+        );
+    }
+
+    #[test]
+    fn batch_mutates_only_when_a_step_does() {
+        let mut a = BatchArgs {
+            steps: vec![
+                step("scene", json!({})),
+                step("inspect", json!({"target": "scene"})),
+            ],
+            ..Default::default()
+        };
+        assert!(!Op::Batch(a.clone()).mutates());
+        a.steps.push(step(
+            "object",
+            json!({"action": "delete", "objects": ["X"]}),
+        ));
+        assert!(Op::Batch(a.clone()).mutates());
+        a.dry_run = true;
+        assert!(!Op::Batch(a.clone()).mutates());
+        a.dry_run = false;
+        a.steps = vec![step("nope", json!({}))];
+        assert!(Op::Batch(a).mutates());
+    }
 }

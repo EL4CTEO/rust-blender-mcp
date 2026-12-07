@@ -16,6 +16,10 @@ pub const PROTO_VERSION: u32 = 1;
 /// Upper bound for one frame (512 MiB): large enough for bulk mesh data.
 pub const MAX_FRAME: usize = 512 << 20;
 pub const APP_DIR: &str = "rust-blender-mcp";
+/// Features this bridge offers beyond the base protocol, announced in the
+/// handshake and the instance file so a server can tell what an older bridge
+/// lacks.
+pub const BRIDGE_CAPABILITIES: &[&str] = &["batch", "revisions"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
@@ -75,6 +79,9 @@ pub struct HelloAck {
     pub bridge_version: String,
     pub headless: bool,
     pub pid: u32,
+    /// See BRIDGE_CAPABILITIES. Empty from bridges that predate it.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Written by the bridge into the instances directory so servers can find it.
@@ -87,6 +94,9 @@ pub struct InstanceFile {
     pub bridge_version: String,
     pub headless: bool,
     pub started_unix: u64,
+    /// See BRIDGE_CAPABILITIES. Empty from bridges that predate it.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 // One message is decoded, handled and dropped: boxing the request would only
@@ -267,5 +277,36 @@ mod tests {
         };
         let buf = encode(&req).unwrap();
         let _: ClientMsg = read_frame(&mut &buf[..]).unwrap();
+    }
+
+    #[test]
+    fn batch_survives_the_wire() {
+        let req = ClientMsg::Request {
+            id: 3,
+            op: Op::Batch(BatchArgs {
+                steps: vec![BatchStep {
+                    op: "object".into(),
+                    args: serde_json::json!({"action": "create", "kind": "cube", "location": [1, 2.5, -3]})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    id: Some("a".into()),
+                }],
+                expected_revision: Some(7),
+                ..Default::default()
+            }),
+        };
+        let buf = encode(&req).unwrap();
+        let ClientMsg::Request {
+            op: Op::Batch(a), ..
+        } = read_frame(&mut &buf[..]).unwrap()
+        else {
+            panic!("wrong variant");
+        };
+        assert!(a.atomic && a.expected_revision == Some(7));
+        let Op::Object(o) = a.steps[0].to_op().unwrap() else {
+            panic!("wrong op");
+        };
+        assert_eq!(o.location, Some([1.0, 2.5, -3.0]));
     }
 }

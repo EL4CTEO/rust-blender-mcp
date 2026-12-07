@@ -9,6 +9,10 @@ Workflow
 
 Every changing call is one undo step and reports a diff of the scene. A failed call is rolled back and leaves nothing behind. Errors name the valid alternatives: read them instead of guessing again.
 
+batch
+- batch runs several of these calls in one round trip, as one undo step that is rolled back whole if any step fails. Use it for a known sequence of edits, not to skip looking at the result.
+- scene and file show a scene revision that goes up with every change made through this server. Pass it as expected_revision so a batch refuses to run on a scene that changed since you read it (in an interactive session the user may be working too). dry_run checks the steps without running them.
+
 exec
 - End the script with an expression to get its value back.
 - If unsure about an operator, type or property, ask docs first. It reads the API of the Blender that is actually running; do not rely on memory of older versions.

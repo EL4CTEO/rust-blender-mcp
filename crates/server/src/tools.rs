@@ -6,8 +6,8 @@ use crate::client::{CallError, Progress};
 use crate::sessions::{Sessions, discover};
 use base64::Engine;
 use bmcp_proto::{
-    AnimateArgs, AssetArgs, BakeArgs, CheckArgs, DocsArgs, ExecArgs, ExportArgs, FailKind,
-    FileArgs, ImportArgs, InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs,
+    AnimateArgs, AssetArgs, BakeArgs, BatchArgs, CheckArgs, DocsArgs, ExecArgs, ExportArgs,
+    FailKind, FileArgs, ImportArgs, InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs,
     MeshGetArgs, MeshSetArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderArgs, Reply,
     SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
 };
@@ -105,6 +105,7 @@ fn error_result(text: impl Into<String>) -> CallToolResult {
 }
 
 pub fn reply_to_result(reply: Reply) -> CallToolResult {
+    let data = reply.data;
     let mut content = Vec::with_capacity(1 + reply.blobs.len());
     if !reply.text.is_empty() {
         content.push(ContentBlock::text(reply.text));
@@ -117,7 +118,45 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    result.structured_content = data;
+    result
+}
+
+/// One line about an instance: pid first (callers parse it), then versions,
+/// mode and what its bridge supports.
+fn instance_line(
+    pid: u32,
+    blender: &str,
+    bridge: &str,
+    headless: bool,
+    capabilities: &[String],
+) -> String {
+    format!(
+        "pid {pid} | Blender {blender} | bridge {bridge} | {} | capabilities: {}",
+        if headless { "headless" } else { "interactive" },
+        if capabilities.is_empty() {
+            "none announced (older bridge: no batch, no revisions)".to_string()
+        } else {
+            capabilities.join(", ")
+        }
+    )
+}
+
+fn instance_json(
+    pid: u32,
+    blender: &str,
+    bridge: &str,
+    headless: bool,
+    capabilities: &[String],
+) -> Value {
+    json!({
+        "pid": pid,
+        "blender_version": blender,
+        "bridge_version": bridge,
+        "headless": headless,
+        "capabilities": capabilities,
+    })
 }
 
 impl BlenderServer {
@@ -573,23 +612,68 @@ impl BlenderServer {
     }
 
     #[tool(
+        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, mesh_set, nodes, uv, animate, stage, scene, inspect, measure, check, mesh_get, file, import, export, exec) and its usual arguments. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
+    )]
+    async fn batch(
+        &self,
+        Parameters(args): Parameters<BatchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // A bridge that predates batch could not even decode the request.
+        if let Ok(client) = self.sessions.client().await
+            && !client.ack.capabilities.iter().any(|c| c == "batch")
+        {
+            return Ok(error_result(format!(
+                "The Blender bridge (pid {}, version {}) does not support batch. Update the rust-blender-mcp extension or launch a new session.",
+                client.info.pid, client.ack.bridge_version
+            )));
+        }
+        self.run(Op::Batch(args)).await
+    }
+
+    #[tool(
         description = "Manage Blender instances: list them, pick the active one, launch a new one (windowed or headless), or close a headless one."
     )]
     async fn session(
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let policy = format!(
+            "this server: exec policy {}, {}",
+            format!("{:?}", self.sessions.cfg.policy).to_lowercase(),
+            if self.sessions.cfg.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            }
+        );
+        let server_json = json!({
+            "exec_policy": self.sessions.cfg.policy,
+            "read_only": self.sessions.cfg.read_only,
+        });
         let describe = |c: &crate::client::Client| {
-            format!(
-                "pid {} | Blender {} | {}",
-                c.info.pid,
-                c.ack.blender_version,
-                if c.ack.headless {
-                    "headless"
-                } else {
-                    "interactive"
-                }
+            (
+                instance_line(
+                    c.info.pid,
+                    &c.ack.blender_version,
+                    &c.ack.bridge_version,
+                    c.ack.headless,
+                    &c.ack.capabilities,
+                ),
+                instance_json(
+                    c.info.pid,
+                    &c.ack.blender_version,
+                    &c.ack.bridge_version,
+                    c.ack.headless,
+                    &c.ack.capabilities,
+                ),
             )
+        };
+        let active_result = |prefix: &str, c: &crate::client::Client| {
+            let (line, mut data) = describe(c);
+            data["server"] = server_json.clone();
+            let mut result = text_result(format!("{prefix}: {line}\n{policy}"));
+            result.structured_content = Some(data);
+            result
         };
         Ok(match args.action {
             SessionAction::List => {
@@ -602,25 +686,46 @@ impl BlenderServer {
                         .iter()
                         .map(|i| {
                             format!(
-                                "{} pid {} | Blender {} | {}",
+                                "{} {}",
                                 if active == Some(i.pid) { "*" } else { " " },
-                                i.pid,
-                                i.blender_version,
-                                if i.headless {
-                                    "headless"
-                                } else {
-                                    "interactive"
-                                }
+                                instance_line(
+                                    i.pid,
+                                    &i.blender_version,
+                                    &i.bridge_version,
+                                    i.headless,
+                                    &i.capabilities
+                                )
                             )
                         })
                         .collect();
-                    text_result(format!("{}\n(* = active)", lines.join("\n")))
+                    let instances: Vec<Value> = found
+                        .iter()
+                        .map(|i| {
+                            let mut v = instance_json(
+                                i.pid,
+                                &i.blender_version,
+                                &i.bridge_version,
+                                i.headless,
+                                &i.capabilities,
+                            );
+                            v["active"] = json!(active == Some(i.pid));
+                            v
+                        })
+                        .collect();
+                    let mut result =
+                        text_result(format!("{}\n(* = active)\n{policy}", lines.join("\n")));
+                    result.structured_content = Some(json!({
+                        "active_pid": active,
+                        "instances": instances,
+                        "server": server_json,
+                    }));
+                    result
                 }
             }
             SessionAction::Use => match args.pid {
                 None => error_result("pid is required for action=use"),
                 Some(pid) => match self.sessions.select(pid).await {
-                    Ok(c) => text_result(format!("Active: {}", describe(&c))),
+                    Ok(c) => active_result("Active", &c),
                     Err(e) => error_result(format!("{e:#}")),
                 },
             },
@@ -629,7 +734,7 @@ impl BlenderServer {
                 .launch(args.headless, args.file.as_deref())
                 .await
             {
-                Ok(c) => text_result(format!("Launched and active: {}", describe(&c))),
+                Ok(c) => active_result("Launched and active", &c),
                 Err(e) => error_result(format!("{e:#}")),
             },
             SessionAction::Close => match self.sessions.close(args.pid).await {
@@ -810,15 +915,12 @@ impl ServerHandler for BlenderServer {
                     found
                         .iter()
                         .map(|i| {
-                            format!(
-                                "pid {} | Blender {} | {}",
+                            instance_line(
                                 i.pid,
-                                i.blender_version,
-                                if i.headless {
-                                    "headless"
-                                } else {
-                                    "interactive"
-                                }
+                                &i.blender_version,
+                                &i.bridge_version,
+                                i.headless,
+                                &i.capabilities,
                             )
                         })
                         .collect::<Vec<_>>()

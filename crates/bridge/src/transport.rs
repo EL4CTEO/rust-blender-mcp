@@ -213,6 +213,10 @@ fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> 
             bridge_version: env!("CARGO_PKG_VERSION").into(),
             headless: sh.headless,
             pid: std::process::id(),
+            capabilities: bmcp_proto::BRIDGE_CAPABILITIES
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
         },
     )?;
     if !ok {

@@ -356,22 +356,31 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     .map(|n| format!("{n} {k}"))
             })
             .collect();
-            Ok(Reply::text(format!(
-                "file: {}\nunsaved changes: {}\nsize on disk: {size}\nBlender {} ({})\ncontents: {}\n",
+            let version = bpy.path("app.version_string")?.extract::<String>()?;
+            let headless = bpy.path("app.background")?.extract::<bool>()?;
+            let revision = crate::runtime::revision();
+            let text = format!(
+                "file: {}\nunsaved changes: {}\nrevision: {revision}\nsize on disk: {size}\nBlender {version} ({})\ncontents: {}\n",
                 if current.is_empty() {
-                    "<never saved>".into()
+                    "<never saved>"
                 } else {
-                    current
+                    current.as_str()
                 },
                 if dirty { "yes" } else { "no" },
-                bpy.path("app.version_string")?.extract::<String>()?,
-                if bpy.path("app.background")?.extract::<bool>()? {
-                    "headless"
-                } else {
-                    "interactive"
-                },
+                if headless { "headless" } else { "interactive" },
                 counts.join(", ")
-            )))
+            );
+            Ok(Reply {
+                text,
+                data: Some(json!({
+                    "path": (!current.is_empty()).then_some(&current),
+                    "unsaved_changes": dirty,
+                    "revision": revision,
+                    "blender_version": version,
+                    "headless": headless,
+                })),
+                blobs: Vec::new(),
+            })
         }
         FileAction::Open => {
             let path = require_blend(&a.path)?;
@@ -381,6 +390,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
             guard_unsaved("open")?;
             call_op(py, "wm.open_mainfile", &kwargs!(py, "filepath" => path))?;
             crate::runtime::set_dirty(false);
+            crate::runtime::bump_revision();
             ctx::reset_baseline();
             Ok(Reply::text(format!("Opened {path}.")))
         }
@@ -388,6 +398,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
             guard_unsaved("start a new file")?;
             call_op(py, "wm.read_homefile", &PyDict::new(py))?;
             crate::runtime::set_dirty(false);
+            crate::runtime::bump_revision();
             ctx::reset_baseline();
             Ok(Reply::text("Started a new file from the startup scene."))
         }
@@ -445,7 +456,7 @@ pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
     ov.exit();
     let word = if a.redo { "Redid" } else { "Undid" };
     if done > 0 {
-        crate::runtime::set_dirty(true);
+        crate::runtime::scene_changed();
     }
     let mut text = format!("{word} {done} of {steps} step(s).");
     if done < steps {

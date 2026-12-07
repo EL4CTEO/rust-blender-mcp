@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- New `batch` tool: up to 200 calls of the scene tools in one round trip. Every step is parsed and checked (read-only mode, exec policy, script syntax) before any runs. Atomic by default: one undo step, rolled back as a whole if a step fails, with the rollback verified against a scene snapshot. `atomic=false` runs each step as its own call; `dry_run` only validates. Replies carry per-step results as structured content.
+- Scene revision: a counter that goes up with every change made through the bridge and with every file opened or started. `scene` and `file` show it; `batch` takes `expected_revision` and refuses to run on a scene that changed since.
+- Tool replies forward their structured data as MCP structured content.
+- `session` list, use and launch show the bridge version, interactive or headless mode, the bridge's capabilities and the server's exec policy, as text and structured content.
+
 ## 0.2.3
 
 - Render previews work with output formats such as BMP and OpenEXR. Preview encoding restores the scene's output settings.
