@@ -966,17 +966,23 @@ pub struct StageArgs {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum MeasureAction {
     /// World-space bounding box of each object and of all together.
     #[default]
     Bounds,
     /// Between the first two objects: origins, gap per axis, closest surface points.
     Distance,
-    /// Cast a ray from origin along direction and report the first hit.
+    /// Cast a ray from origin along direction and report the first hit (including material).
     Raycast,
     /// Pairs of mesh objects whose surfaces intersect.
     Overlaps,
+    /// Connected mesh components (islands) with face counts and world-space bounds.
+    Islands,
+    /// Closest surface point, normal and distance from each world-space point in `points`.
+    Nearest,
+    /// Cast ray(s) from the camera through normalized [x, y] image coordinates (0..1, top-left origin).
+    CameraPick,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -993,4 +999,16 @@ pub struct MeasureArgs {
     /// For raycast. Default straight down.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
+    /// Optional distance limit for raycast, nearest, and camera_pick.
+    #[serde(default)]
+    pub max_distance: Option<f64>,
+    /// For nearest: world-space points [[x, y, z], ...].
+    #[serde(default)]
+    pub points: Vec<[f64; 3]>,
+    /// For camera_pick: normalized image coordinates [[x, y], ...] in 0..1 (top-left origin).
+    #[serde(default)]
+    pub pixels: Vec<[f64; 2]>,
+    /// For camera_pick: camera object name (default: active scene camera).
+    #[serde(default)]
+    pub camera: Option<String>,
 }

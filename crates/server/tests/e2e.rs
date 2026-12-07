@@ -646,3 +646,64 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn measure_islands_nearest_material_raycast_and_camera_pick() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // Assign a named material to Cube and check raycast reports it
+    mcp.ok(
+        "material",
+        json!({"name": "QA_Red", "base_color": [0.8, 0.1, 0.1], "objects": ["Cube"]}),
+    );
+    let ray = mcp.ok(
+        "measure",
+        json!({"action": "raycast", "origin": [0, 0, 10], "direction": [0, 0, -1]}),
+    );
+    assert!(
+        ray.text.contains("Hit Cube") && ray.text.contains("material QA_Red"),
+        "{}",
+        ray.text
+    );
+
+    // Camera pick at center [0.5, 0.5] hits the default Cube
+    let pick = mcp.ok(
+        "measure",
+        json!({"action": "camera_pick", "pixels": [[0.5, 0.5]]}),
+    );
+    assert!(
+        pick.text.contains("Hit Cube") && pick.text.contains("material QA_Red"),
+        "{}",
+        pick.text
+    );
+
+    // Nearest point to [3, 0, 0] on default 2m Cube is [1, 0, 0] (distance 2)
+    let near = mcp.ok(
+        "measure",
+        json!({"action": "nearest", "objects": ["Cube"], "points": [[3.0, 0.0, 0.0]]}),
+    );
+    assert!(
+        near.text.contains("Cube at (1, 0, 0)") && near.text.contains("dist 2"),
+        "{}",
+        near.text
+    );
+
+    // Create a two-island mesh and verify islands reports 2 islands
+    mcp.ok(
+        "mesh_set",
+        json!({
+            "object": "TwoIslands",
+            "verts": [[0,0,0],[1,0,0],[0,1,0], [5,0,0],[6,0,0],[5,1,0]],
+            "faces": [[0,1,2], [3,4,5]]
+        }),
+    );
+    let isl = mcp.ok(
+        "measure",
+        json!({"action": "islands", "objects": ["TwoIslands"]}),
+    );
+    assert!(isl.text.contains("2 island(s)"), "{}", isl.text);
+
+    mcp.ok("session", json!({"action": "close"}));
+}

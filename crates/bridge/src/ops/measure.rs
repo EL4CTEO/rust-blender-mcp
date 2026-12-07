@@ -152,6 +152,63 @@ fn distance(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     Ok(Reply::text(lines.join("\n")))
 }
 
+fn hit_material(py: Python<'_>, dg: &Obj<'_>, obj: &Obj<'_>, face_index: i64) -> Option<String> {
+    if face_index < 0 {
+        return None;
+    }
+    let locals = PyDict::new(py);
+    locals.set_item("obj", obj).ok()?;
+    locals.set_item("dg", dg).ok()?;
+    locals.set_item("idx", face_index).ok()?;
+    py.eval(
+        c"(lambda o: (lambda m: (o.material_slots[m.polygons[idx].material_index].material.name if (idx < len(m.polygons) and m.polygons[idx].material_index < len(o.material_slots) and o.material_slots[m.polygons[idx].material_index].material) else None))(o.data) if (o.type == 'MESH' and o.data) else None)(obj.evaluated_get(dg))",
+        Some(&locals),
+        None,
+    )
+    .ok()
+    .and_then(|v| v.extract::<Option<String>>().ok())
+    .flatten()
+}
+
+fn cast_one(
+    py: Python<'_>,
+    dg: &Obj<'_>,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    max_dist: Option<f64>,
+) -> Result<String, OpErr> {
+    let scene = bpy(py)?.path("context.scene")?;
+    let hit = match max_dist {
+        Some(d) => scene.call_method(
+            "ray_cast",
+            (dg, origin.to_vec(), dir.to_vec()),
+            Some(&crate::kwargs!(py, "distance" => d)),
+        )?,
+        None => scene.call_method1("ray_cast", (dg, origin.to_vec(), dir.to_vec()))?,
+    };
+    if !hit.get_item(0)?.is_truthy()? {
+        return Ok(format!("No hit from {} along {}.", p3(&origin), p3(&dir)));
+    }
+    let at: Vec<f64> = hit.get_item(1)?.extract()?;
+    let normal: Vec<f64> = hit.get_item(2)?.extract()?;
+    let face_idx: i64 = hit.get_item(3)?.extract()?;
+    let obj = hit.get_item(4)?;
+    let dist =
+        ((at[0] - origin[0]).powi(2) + (at[1] - origin[1]).powi(2) + (at[2] - origin[2]).powi(2))
+            .sqrt();
+    let mat_suffix = match hit_material(py, dg, &obj, face_idx) {
+        Some(m) => format!(", material {m}"),
+        None => String::new(),
+    };
+    Ok(format!(
+        "Hit {} at {}, {} from the origin, surface normal {}, face {face_idx}{mat_suffix}.",
+        obj.string("name")?,
+        p3(&at),
+        num(dist),
+        p3(&normal),
+    ))
+}
+
 fn raycast(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     let origin = a
         .origin
@@ -163,29 +220,207 @@ fn raycast(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     }
     let dir = [d[0] / len, d[1] / len, d[2] / len];
     let dg = depsgraph(py)?;
-    let hit = bpy(py)?
-        .path("context.scene")?
-        .call_method1("ray_cast", (&dg, origin.to_vec(), dir.to_vec()))?;
-    if !hit.get_item(0)?.is_truthy()? {
-        return Ok(Reply::text(format!(
-            "No hit from {} along {}.",
-            p3(&origin),
-            p3(&dir)
-        )));
+    Ok(Reply::text(cast_one(py, &dg, origin, dir, a.max_distance)?))
+}
+
+fn islands(py: Python<'_>, a: &MeasureArgs) -> OpResult {
+    let objs = if a.objects.is_empty() {
+        pick_targets(py, &[])?
+            .into_iter()
+            .filter(|o| o.string("type").is_ok_and(|t| t == "MESH"))
+            .collect()
+    } else {
+        lookup::objects(py, &a.objects)?
+    };
+    if objs.is_empty() {
+        return Ok(Reply::text("No mesh objects to inspect."));
     }
-    let at: Vec<f64> = hit.get_item(1)?.extract()?;
-    let normal: Vec<f64> = hit.get_item(2)?.extract()?;
-    let dist =
-        ((at[0] - origin[0]).powi(2) + (at[1] - origin[1]).powi(2) + (at[2] - origin[2]).powi(2))
-            .sqrt();
-    Ok(Reply::text(format!(
-        "Hit {} at {}, {} from the origin, surface normal {}, face {}.",
-        hit.get_item(4)?.string("name")?,
-        p3(&at),
-        num(dist),
-        p3(&normal),
-        hit.get_item(3)?.extract::<i64>()?
-    )))
+    let dg = depsgraph(py)?;
+    let mut lines = Vec::new();
+    for obj in &objs {
+        let name = obj.string("name")?;
+        if obj.string("type")? != "MESH" {
+            continue;
+        }
+        let locals = PyDict::new(py);
+        locals.set_item("obj", obj)?;
+        locals.set_item("dg", &dg)?;
+        let summary: Vec<(usize, Vec<f64>, Vec<f64>)> = py
+            .eval(
+                c"(lambda bm, mw: (
+                    bm.from_object(obj, dg),
+                    bm.transform(mw),
+                    bm.faces.ensure_lookup_table(),
+                    (lambda seen, out: (
+                        [
+                            (lambda stack, fcnt, mn, mx: (
+                                [stack.extend([nf for e in f.edges for nf in e.link_faces if nf.index not in seen]) for f in iter(lambda: stack.pop() if stack else None, None) if not (f.index in seen or seen.add(f.index) or (fcnt.__setitem__(0, fcnt[0]+1), [mn.__setitem__(k, min(mn[k], v.co[k])) or mx.__setitem__(k, max(mx[k], v.co[k])) for v in f.verts for k in range(3)]))],
+                                out.append((fcnt[0], mn, mx))
+                            ))([f0], [0], [1e30,1e30,1e30], [-1e30,-1e30,-1e30])
+                            for f0 in bm.faces if f0.index not in seen
+                        ],
+                        bm.free(),
+                        sorted(out, key=lambda x: -x[0])
+                    )[2])(set(), [])
+                )[3])(__import__('bmesh').new(), obj.matrix_world)",
+                Some(&locals),
+                None,
+            )?
+            .extract()?;
+        lines.push(format!("{name}: {} island(s)", summary.len()));
+        for (idx, (faces, mn, mx)) in summary.iter().take(25).enumerate() {
+            let sz = [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]];
+            lines.push(format!(
+                "  #{}: {faces} face(s), min {} max {} size {}",
+                idx + 1,
+                p3(mn),
+                p3(mx),
+                p3(&sz)
+            ));
+        }
+        if summary.len() > 25 {
+            lines.push(format!("  ... ({} more island(s))", summary.len() - 25));
+        }
+    }
+    Ok(Reply::text(lines.join("\n")))
+}
+
+fn nearest_points(py: Python<'_>, a: &MeasureArgs) -> OpResult {
+    if a.points.is_empty() {
+        return Err(invalid(
+            "nearest needs at least one world-space point in points",
+        ));
+    }
+    let objs = if a.objects.is_empty() {
+        pick_targets(py, &[])?
+            .into_iter()
+            .filter(|o| o.string("type").is_ok_and(|t| t == "MESH"))
+            .collect()
+    } else {
+        lookup::objects(py, &a.objects)?
+    };
+    if objs.is_empty() {
+        return Err(invalid("no mesh objects available to measure against"));
+    }
+    let dg = depsgraph(py)?;
+    let mut trees = Vec::new();
+    for obj in &objs {
+        if let Ok((tree, _)) = world_tree(py, obj, &dg) {
+            trees.push((obj.string("name")?, tree));
+        }
+    }
+    if trees.is_empty() {
+        return Err(invalid("none of the target objects have measurable faces"));
+    }
+    struct NearestHit {
+        dist: f64,
+        name: String,
+        point: Vec<f64>,
+        normal: Vec<f64>,
+        face: i64,
+    }
+    let mut lines = Vec::new();
+    for pt in &a.points {
+        let mut best: Option<NearestHit> = None;
+        for (name, tree) in &trees {
+            let hit = match a.max_distance {
+                Some(d) => tree.call_method1("find_nearest", (pt.to_vec(), d))?,
+                None => tree.call_method1("find_nearest", (pt.to_vec(),))?,
+            };
+            let loc = hit.get_item(0)?;
+            if loc.is_none() {
+                continue;
+            }
+            let dist: f64 = hit.get_item(3)?.extract()?;
+            if best.as_ref().is_none_or(|b| dist < b.dist) {
+                best = Some(NearestHit {
+                    dist,
+                    name: name.clone(),
+                    point: loc.extract()?,
+                    normal: hit.get_item(1)?.extract()?,
+                    face: hit.get_item(2)?.extract()?,
+                });
+            }
+        }
+        match best {
+            Some(h) => lines.push(format!(
+                "{} -> {} at {}, dist {}, normal {}, face {}",
+                p3(pt),
+                h.name,
+                p3(&h.point),
+                num(h.dist),
+                p3(&h.normal),
+                h.face
+            )),
+            None => lines.push(format!("{} -> no surface within range", p3(pt))),
+        }
+    }
+    Ok(Reply::text(lines.join("\n")))
+}
+
+fn camera_pick(py: Python<'_>, a: &MeasureArgs) -> OpResult {
+    if a.pixels.is_empty() {
+        return Err(invalid(
+            "camera_pick needs normalized [x, y] coordinates (0..1, top-left origin) in pixels",
+        ));
+    }
+    let bpy = bpy(py)?;
+    let scene = bpy.path("context.scene")?;
+    let cam = match &a.camera {
+        Some(name) => {
+            let c = lookup::object(py, name)?;
+            if c.string("type")? != "CAMERA" {
+                return Err(invalid(format!("'{name}' is not a camera")));
+            }
+            c
+        }
+        None => {
+            let c = scene.g("camera")?;
+            if c.is_none() {
+                return Err(invalid("the scene has no active camera"));
+            }
+            c
+        }
+    };
+    let dg = depsgraph(py)?;
+    let locals = PyDict::new(py);
+    locals.set_item("scene", &scene)?;
+    locals.set_item("cam", &cam)?;
+    let cam_name = cam.string("name")?;
+    let mut lines = vec![format!("Camera pick via {cam_name}:")];
+    for &[px, py_coord] in &a.pixels {
+        if !(0.0..=1.0).contains(&px) || !(0.0..=1.0).contains(&py_coord) {
+            return Err(invalid(format!(
+                "pixel [{px}, {py_coord}] must be normalized in 0..1"
+            )));
+        }
+        locals.set_item("px", px)?;
+        locals.set_item("py_c", py_coord)?;
+        let (origin, dir): (Vec<f64>, Vec<f64>) = py
+            .eval(
+                c"(lambda frame, mw: (
+                    (lambda tr, br, bl, tl: (
+                        (lambda p: (
+                            (list(mw.translation), list((p - mw.translation).normalized()))
+                            if cam.data.type != 'ORTHO'
+                            else (list(p), list((mw.to_3x3() @ __import__('mathutils').Vector((0.0, 0.0, -1.0))).normalized()))
+                        ))(tl.lerp(tr, px).lerp(bl.lerp(br, px), py_c))
+                    ))(mw @ frame[0], mw @ frame[1], mw @ frame[2], mw @ frame[3])
+                ))(cam.data.view_frame(scene=scene), cam.matrix_world)",
+                Some(&locals),
+                None,
+            )?
+            .extract()?;
+        let res = cast_one(
+            py,
+            &dg,
+            [origin[0], origin[1], origin[2]],
+            [dir[0], dir[1], dir[2]],
+            a.max_distance,
+        )?;
+        lines.push(format!("  [{}, {}] -> {res}", num(px), num(py_coord)));
+    }
+    Ok(Reply::text(lines.join("\n")))
 }
 
 fn overlaps(py: Python<'_>, a: &MeasureArgs) -> OpResult {
@@ -305,5 +540,8 @@ pub fn run(py: Python<'_>, a: &MeasureArgs) -> OpResult {
         MeasureAction::Distance => distance(py, a),
         MeasureAction::Raycast => raycast(py, a),
         MeasureAction::Overlaps => overlaps(py, a),
+        MeasureAction::Islands => islands(py, a),
+        MeasureAction::Nearest => nearest_points(py, a),
+        MeasureAction::CameraPick => camera_pick(py, a),
     }
 }

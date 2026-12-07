@@ -562,7 +562,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, a ray cast, and which objects intersect. Use it to place things precisely and to find floating or interpenetrating parts.",
+        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (with hit material), intersecting object pairs, mesh islands, nearest surface points, and camera pixel picking (image [x, y] -> object/face/material). Use it to place things precisely and inspect renders.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
