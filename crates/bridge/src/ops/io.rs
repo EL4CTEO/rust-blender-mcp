@@ -1,7 +1,8 @@
 //! Files: export with engine presets, import, open/save, undo.
 
-use super::util::select_only;
+use super::util::{ensure_collection, select_only};
 use crate::error::{OpErr, OpResult, describe, invalid};
+use crate::lookup::glob;
 use crate::px::{Obj, Px, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
 use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs};
@@ -29,17 +30,17 @@ fn exporter(ext: &str) -> Option<Exporter> {
         "glb" => e(
             "export_scene.gltf",
             "use_selection",
-            json!({"export_format": "GLB", "export_apply": true}),
+            json!({"export_format": "GLB", "export_apply": true, "use_active_scene": true}),
         ),
         "gltf" => e(
             "export_scene.gltf",
             "use_selection",
-            json!({"export_format": "GLTF_SEPARATE", "export_apply": true}),
+            json!({"export_format": "GLTF_SEPARATE", "export_apply": true, "use_active_scene": true}),
         ),
         "fbx" => e(
             "export_scene.fbx",
             "use_selection",
-            json!({"use_mesh_modifiers": true, "add_leaf_bones": false}),
+            json!({"use_mesh_modifiers": true, "add_leaf_bones": false, "use_active_collection": false}),
         ),
         "obj" => e(
             "wm.obj_export",
@@ -258,13 +259,33 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             a.path
         ))
     })?;
-    Ok(Reply::text(format!(
-        "Exported {count} object(s){} to {} ({}, {}){preset_name}.",
-        if use_selection { "" } else { " (whole scene)" },
-        a.path,
-        ext.to_uppercase(),
-        human_size(size)
-    )))
+    let locals = PyDict::new(py);
+    locals.set_item("p", &a.path)?;
+    let sha: String = py
+        .eval(
+            c"(lambda h, f: ([h.update(c) for c in iter(lambda: f.read(1048576), b'')], f.close(), h.hexdigest())[2])(__import__('hashlib').sha256(), open(p, 'rb'))",
+            Some(&locals),
+            None,
+        )?
+        .extract()?;
+    Ok(Reply {
+        text: format!(
+            "Exported {count} object(s){} to {} ({}, {}, sha256={}){preset_name}.",
+            if use_selection { "" } else { " (whole scene)" },
+            a.path,
+            ext.to_uppercase(),
+            human_size(size),
+            &sha[..12]
+        ),
+        data: Some(json!({
+            "path": a.path,
+            "format": ext.to_uppercase(),
+            "object_count": count,
+            "size_bytes": size,
+            "sha256": sha,
+        })),
+        blobs: Vec::new(),
+    })
 }
 
 pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
@@ -274,26 +295,69 @@ pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
     let ext = extension(&a.path);
     let bpy = bpy(py)?;
     if ext == "blend" {
-        // Append every object of the file into the current scene.
+        let dest_coll = match &a.collection {
+            Some(c) => ensure_collection(py, c)?,
+            None => bpy.path("context.scene.collection")?,
+        };
         let cm = bpy.path("data.libraries")?.call_method(
             "load",
             (&a.path,),
-            Some(&kwargs!(py, "link" => false)),
+            Some(&kwargs!(py, "link" => a.link)),
         )?;
         let pair = cm.call_method0("__enter__")?;
         let (src, dst) = (pair.get_item(0)?, pair.get_item(1)?);
-        dst.setattr("objects", src.g("objects")?)?;
+        let import_colls = !a.collections.is_empty();
+        if import_colls {
+            let names: Vec<String> = src
+                .g("collections")?
+                .each()?
+                .iter()
+                .filter_map(|x| x.extract::<String>().ok())
+                .filter(|n| a.collections.iter().any(|pat| glob(pat, n)))
+                .collect();
+            dst.setattr("collections", names)?;
+        } else {
+            let names: Vec<String> = src
+                .g("objects")?
+                .each()?
+                .iter()
+                .filter_map(|x| x.extract::<String>().ok())
+                .filter(|n| a.objects.is_empty() || a.objects.iter().any(|pat| glob(pat, n)))
+                .collect();
+            dst.setattr("objects", names)?;
+        }
         cm.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-        let target = bpy.path("context.scene.collection.objects")?;
-        let mut n = 0;
+        let verb = if a.link { "Linked" } else { "Appended" };
+        if import_colls {
+            let target = dest_coll.g("children")?;
+            let mut n = 0usize;
+            for c in dst.g("collections")?.each()? {
+                if !c.is_none() {
+                    let cname = c.string("name")?;
+                    if !target.contains(&cname)? {
+                        target.call_method1("link", (c,))?;
+                    }
+                    n += 1;
+                }
+            }
+            return Ok(Reply::text(format!(
+                "{verb} {n} collection(s) from {}.",
+                a.path
+            )));
+        }
+        let target = dest_coll.g("objects")?;
+        let mut n = 0usize;
         for o in dst.g("objects")?.each()? {
             if !o.is_none() {
-                target.call_method1("link", (o,))?;
+                let oname = o.string("name")?;
+                if !target.contains(&oname)? {
+                    target.call_method1("link", (o,))?;
+                }
                 n += 1;
             }
         }
         return Ok(Reply::text(format!(
-            "Appended {n} object(s) from {}.",
+            "{verb} {n} object(s) from {}.",
             a.path
         )));
     }

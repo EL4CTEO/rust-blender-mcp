@@ -646,3 +646,48 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_blend_selective_link_and_export_receipt() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_imp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.blend");
+    let glb = dir.join("out.glb");
+
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Lib_Keep", "collection": "LibColl"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "sphere", "name": "Lib_Skip", "collection": "LibColl"}),
+    );
+    mcp.ok("file", json!({"action": "save_as", "path": lib}));
+
+    // Export receipt includes size_bytes and sha256
+    let exp = mcp.ok("export", json!({"path": glb, "objects": ["Lib_Keep"]}));
+    assert!(exp.text.contains("sha256="), "{}", exp.text);
+    assert_eq!(exp.data["object_count"], json!(1));
+    assert!(exp.data["sha256"].as_str().unwrap_or("").len() == 64);
+
+    // Start fresh file and selectively link only Lib_Keep into ImportedColl
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    let imp = mcp.ok(
+        "import",
+        json!({"path": lib, "link": true, "objects": ["Lib_Keep"], "collection": "ImportedColl"}),
+    );
+    assert!(imp.text.contains("Linked 1 object(s)"), "{}", imp.text);
+    let sc = mcp.ok("scene", json!({"name": "Lib_*"}));
+    assert!(
+        sc.text.contains("Lib_Keep") && !sc.text.contains("Lib_Skip"),
+        "{}",
+        sc.text
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}

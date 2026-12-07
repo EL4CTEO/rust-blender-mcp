@@ -476,8 +476,20 @@ pub struct ExportArgs {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImportArgs {
     /// File to import: glb, gltf, fbx, obj, stl, ply, usd*, abc, svg, or blend
-    /// (appends its objects).
+    /// (appends or links its objects/collections).
     pub path: String,
+    /// For .blend files: link datablocks instead of appending copies (default false).
+    #[serde(default)]
+    pub link: bool,
+    /// For .blend files: only import objects matching these name globs (empty = all).
+    #[serde(default)]
+    pub objects: Vec<String>,
+    /// For .blend files: import collections matching these name globs instead of raw objects.
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// Destination collection to place imported objects/collections into (created if missing).
+    #[serde(default)]
+    pub collection: Option<String>,
     /// Extra keyword arguments for the import operator.
     #[serde(default)]
     pub options: Map<String, Value>,
