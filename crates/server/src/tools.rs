@@ -117,7 +117,9 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    result.structured_content = reply.data;
+    result
 }
 
 impl BlenderServer {
@@ -477,13 +479,13 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text and curves; transform; duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
         Parameters(args): Parameters<ObjectArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(Op::Object(args)).await
+        self.run(Op::Object(Box::new(args))).await
     }
 
     #[tool(
@@ -494,7 +496,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "The modifier stack of one or more objects: add a modifier with its properties, change it, apply it into the mesh, remove it, or reorder it."
+        description = "The modifier stack of one or more objects: list it, add a modifier with its properties, change it, toggle it in viewport and render, apply it into the mesh, remove it, or reorder it. Geometry Nodes inputs are listed and set by socket name or identifier."
     )]
     async fn modifier(
         &self,

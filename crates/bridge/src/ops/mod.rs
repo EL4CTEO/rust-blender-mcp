@@ -95,6 +95,12 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
         Op::Asset(a) => transaction(py, "asset", || asset::run(py, a)),
         Op::Object(a) => transaction(py, "object", || object::run(py, a)),
         Op::Set(a) => transaction(py, "set", || set::run(py, a)),
+        Op::Modifier(a) if matches!(a.action, bmcp_proto::ModifierAction::List) => {
+            let ov = ctx::enter(py)?;
+            let result = modifier::list(py, a);
+            ov.exit();
+            result
+        }
         Op::Modifier(a) => transaction(py, "modifier", || modifier::run(py, a)),
         Op::Material(a) if matches!(a.action, bmcp_proto::MaterialAction::List) => {
             material::run(py, a)

@@ -24,7 +24,8 @@ pub enum Op {
     File(FileArgs),
     Undo(UndoArgs),
     Asset(AssetArgs),
-    Object(ObjectArgs),
+    /// Boxed: the object arguments are by far the largest.
+    Object(Box<ObjectArgs>),
     Set(SetArgs),
     Modifier(ModifierArgs),
     Material(MaterialArgs),
@@ -78,9 +79,9 @@ impl Op {
             Op::MeshGet(_) | Op::Check(_) | Op::Measure(_) => false,
             Op::Material(a) => !matches!(a.action, MaterialAction::List),
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
+            Op::Modifier(a) => !matches!(a.action, ModifierAction::List),
             Op::Object(_)
             | Op::Set(_)
-            | Op::Modifier(_)
             | Op::MeshEdit(_)
             | Op::Uv(_)
             | Op::Bake(_)
@@ -540,10 +541,12 @@ pub struct AssetArgs {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectAction {
-    /// Add a primitive, light, camera, empty, text, curve or armature (kind).
+    /// Add a primitive, light, camera, empty, text, curve, armature or
+    /// collection instance (kind).
     #[default]
     Create,
     /// Set location, rotation (degrees) and scale; relative=true adds instead.
+    /// yaw_only=true keeps objects upright.
     Transform,
     /// Copy objects (with their own data unless linked=true).
     Duplicate,
@@ -567,6 +570,8 @@ pub enum ObjectAction {
     Convert,
     /// Lower objects until they rest on what is below them (or on Z=0).
     Drop,
+    /// Set custom properties (props) and remove others (unset).
+    CustomProps,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -578,7 +583,10 @@ pub struct ObjectArgs {
     pub objects: Vec<String>,
     /// For create: cube, plane, circle, sphere, ico_sphere, cylinder, cone,
     /// torus, grid, monkey, empty, camera, point, sun, spot, area, text,
-    /// curve, armature.
+    /// curve, armature, instance. A curve with options.points ([[x, y, z],
+    /// ...]) is built from them; options.spline_type (POLY, BEZIER, NURBS),
+    /// closed, bevel_depth and resolution_u shape it. An instance is an empty
+    /// showing the collection named in options.collection.
     #[serde(default)]
     pub kind: Option<String>,
     /// Name for the created, duplicated or renamed object.
@@ -614,6 +622,25 @@ pub struct ObjectArgs {
     pub origin: Option<Value>,
     #[serde(default)]
     pub visible: Option<bool>,
+    /// For apply, origin, convert and join on objects whose data other
+    /// objects also use: edit_shared (default) edits it for all of them,
+    /// make_single_user gives each object its own copy first, reject fails.
+    #[serde(default)]
+    pub shared_policy: Option<String>,
+    /// For custom_props: custom properties to set, e.g. {"price": 120}.
+    #[serde(default)]
+    pub props: Map<String, Value>,
+    /// For custom_props: custom property names to remove.
+    #[serde(default)]
+    pub unset: Vec<String>,
+    /// For create, transform and duplicate: rotate about Z only, keeping X
+    /// and Y at 0 so the object stays upright.
+    #[serde(default)]
+    pub yaw_only: bool,
+    /// For create: make an empty that instances the collection named in
+    /// options.collection (same as kind=instance).
+    #[serde(default)]
+    pub collection_instance: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -642,6 +669,9 @@ pub enum ModifierAction {
     Remove,
     /// Move the modifier to position `index` in the stack.
     Move,
+    /// The modifier stack of each object, with Geometry Nodes inputs (name,
+    /// identifier, value) and the evaluated instance count. Read-only.
+    List,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -649,7 +679,9 @@ pub enum ModifierAction {
 pub struct ModifierArgs {
     #[serde(default)]
     pub action: ModifierAction,
-    /// Objects: names or globs.
+    /// Objects: names or globs. For list, empty means every object that has
+    /// modifiers.
+    #[serde(default)]
     pub objects: Vec<String>,
     /// For add: the modifier type, e.g. BEVEL, SUBSURF, MIRROR, ARRAY,
     /// SOLIDIFY, BOOLEAN, DECIMATE, NODES.
@@ -659,11 +691,19 @@ pub struct ModifierArgs {
     #[serde(default)]
     pub name: Option<String>,
     /// Modifier properties, e.g. {"width": 0.02, "segments": 3}. Objects and
-    /// node groups are given by name.
+    /// node groups are given by name. On a NODES modifier, Geometry Nodes
+    /// inputs are set by socket name or identifier: {"node_group": "Scatter",
+    /// "Count": 12, "Socket_3": 0.5}.
     #[serde(default)]
     pub props: Map<String, Value>,
     #[serde(default)]
     pub index: Option<usize>,
+    /// For add and set: show the modifier in the viewport.
+    #[serde(default)]
+    pub viewport: Option<bool>,
+    /// For add and set: use the modifier in renders.
+    #[serde(default)]
+    pub render: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

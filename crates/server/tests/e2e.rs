@@ -646,3 +646,337 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn object_shared_policy_curves_custom_props_and_gn_sockets() {
+    fn input<'a>(listed: &'a Outcome, modifier: &str, socket: &str) -> &'a Value {
+        listed.data["objects"][0]["modifiers"]
+            .as_array()
+            .expect("modifiers are listed")
+            .iter()
+            .find(|m| m["name"] == modifier)
+            .and_then(|m| m["inputs"].as_array())
+            .and_then(|inputs| inputs.iter().find(|i| i["name"] == socket))
+            .unwrap_or_else(|| panic!("no input {socket} in {}", listed.data))
+    }
+
+    let mut mcp = Mcp::start();
+    let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let pid = launched
+        .text
+        .split_once("pid ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Shared mesh data: reject refuses, make_single_user copies first.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Shared", "location": [0, 0, 0]}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["E2E_Shared"], "linked": true,
+               "name": "E2E_Twin", "location": [4, 0, 0]}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["E2E_Twin"], "rotation": [30, 20, 45], "scale": [2, 2, 2]}),
+    );
+    let refused = mcp.call(
+        "object",
+        json!({"action": "apply", "objects": ["E2E_Twin"], "shared_policy": "reject"}),
+    );
+    assert!(
+        refused.error
+            && refused.text.contains("shares mesh")
+            && refused.text.contains("2 users")
+            && refused.text.contains("E2E_Shared")
+            && refused.text.contains("make_single_user"),
+        "{}",
+        refused.text
+    );
+    let bogus = mcp.call(
+        "object",
+        json!({"action": "apply", "objects": ["E2E_Twin"], "shared_policy": "sometimes"}),
+    );
+    assert!(
+        bogus.error && bogus.text.contains("edit_shared"),
+        "{}",
+        bogus.text
+    );
+    let still = mcp.ok(
+        "exec",
+        json!({"code": "(D.objects['E2E_Twin'].data == D.objects['E2E_Shared'].data, D.objects['E2E_Twin'].data.users, tuple(round(v, 3) for v in D.objects['E2E_Twin'].scale))",
+               "read_only": true}),
+    );
+    assert!(
+        still.text.contains("(True, 2, (2.0, 2.0, 2.0))"),
+        "{}",
+        still.text
+    );
+    let applied = mcp.ok(
+        "object",
+        json!({"action": "apply", "objects": ["E2E_Twin"], "shared_policy": "make_single_user"}),
+    );
+    assert!(
+        applied.text.contains("E2E_Twin now has its own mesh")
+            && applied.text.contains("Applied transforms on E2E_Twin"),
+        "{}",
+        applied.text
+    );
+    let split = mcp.ok(
+        "exec",
+        json!({"code": "(D.objects['E2E_Twin'].data != D.objects['E2E_Shared'].data, D.objects['E2E_Shared'].data.users, tuple(round(v, 3) for v in D.objects['E2E_Twin'].scale), round(D.objects['E2E_Shared'].dimensions.x, 3), round(max(abs(v.co.z) for v in D.objects['E2E_Twin'].data.vertices), 2) > 1.5)",
+               "read_only": true}),
+    );
+    assert!(
+        split.text.contains("(True, 1, (1.0, 1.0, 1.0), 2.0, True)"),
+        "{}",
+        split.text
+    );
+
+    // Upright placement: X and Y tilt are dropped.
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["E2E_Shared"], "rotation": [15, 25, 90], "yaw_only": true}),
+    );
+    let upright = mcp.ok(
+        "exec",
+        json!({"code": "tuple(round(math.degrees(r), 3) for r in D.objects['E2E_Shared'].rotation_euler)",
+               "read_only": true}),
+    );
+    assert!(
+        upright.text.contains("(0.0, 0.0, 90.0)"),
+        "{}",
+        upright.text
+    );
+
+    // Custom properties.
+    let set = mcp.ok(
+        "object",
+        json!({"action": "custom_props", "objects": ["E2E_Shared", "E2E_Twin"],
+               "props": {"price": 120, "tag": "oak", "size": [1.5, 2, 3]}}),
+    );
+    assert!(set.text.contains("price = 120"), "{}", set.text);
+    let props = mcp.ok(
+        "exec",
+        json!({"code": "(D.objects['E2E_Shared']['price'], D.objects['E2E_Twin']['tag'], list(D.objects['E2E_Twin']['size']))",
+               "read_only": true}),
+    );
+    assert!(
+        props.text.contains("(120, 'oak', [1.5, 2.0, 3.0])"),
+        "{}",
+        props.text
+    );
+    let unset = mcp.ok(
+        "object",
+        json!({"action": "custom_props", "objects": ["E2E_Shared"], "unset": ["tag", "missing"]}),
+    );
+    assert!(
+        unset.text.contains("removed tag") && unset.text.contains("not set: missing"),
+        "{}",
+        unset.text
+    );
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "('tag' in D.objects['E2E_Shared'], 'price' in D.objects['E2E_Shared'], 'tag' in D.objects['E2E_Twin'])",
+               "read_only": true}),
+    );
+    assert!(left.text.contains("(False, True, True)"), "{}", left.text);
+    let empty = mcp.call(
+        "object",
+        json!({"action": "custom_props", "objects": ["E2E_Shared"]}),
+    );
+    assert!(empty.error, "{}", empty.text);
+
+    // A closed, bevelled 3D curve from points.
+    let curve = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "E2E_Path", "location": [0, 6, 0],
+               "options": {"points": [[0, 0, 0], [1, 0, 0.5], [1, 1, 1], [0, 1, 0.5]],
+                           "spline_type": "POLY", "closed": true, "bevel_depth": 0.05,
+                           "resolution_u": 6}}),
+    );
+    assert!(
+        curve.text.contains("Created curve 'E2E_Path'")
+            && curve.text.contains("4 POLY point(s), closed"),
+        "{}",
+        curve.text
+    );
+    let spline = mcp.ok(
+        "exec",
+        json!({"code": "c = D.objects['E2E_Path'].data\ns = c.splines[0]\n(s.type, len(s.points), s.use_cyclic_u, round(c.bevel_depth, 3), c.resolution_u, tuple(round(x, 3) for x in s.points[2].co[:3]), c.dimensions, tuple(D.objects['E2E_Path'].location))",
+               "read_only": true}),
+    );
+    assert!(
+        spline
+            .text
+            .contains("('POLY', 4, True, 0.05, 6, (1.0, 1.0, 1.0), '3D', (0.0, 6.0, 0.0))"),
+        "{}",
+        spline.text
+    );
+    let bezier = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "E2E_Bez",
+               "options": {"points": [[0, 0, 0], [1, 0, 1], [2, 0, 0]], "spline_type": "bezier"}}),
+    );
+    assert!(bezier.text.contains("3 BEZIER point(s)"), "{}", bezier.text);
+    let bad_spline = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "curve", "options": {"points": [[0, 0, 0], [1, 0, 0]], "spline_type": "ARC"}}),
+    );
+    assert!(
+        bad_spline.error && bad_spline.text.contains("NURBS"),
+        "{}",
+        bad_spline.text
+    );
+    // Without points, curve keeps making the stock Bezier primitive.
+    let stock = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "E2E_Stock"}),
+    );
+    assert!(stock.text.contains("Created curve"), "{}", stock.text);
+
+    // An upright collection instance.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_KitPart", "collection": "E2E_Kit"}),
+    );
+    let instance = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "instance", "name": "E2E_KitCopy",
+               "options": {"collection": "E2E_Kit"}, "location": [8, 0, 0],
+               "rotation": [10, 5, 30], "yaw_only": true}),
+    );
+    assert!(
+        instance.text.contains("instancing collection 'E2E_Kit'"),
+        "{}",
+        instance.text
+    );
+    let inst = mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['E2E_KitCopy']\n(o.type, o.instance_type, o.instance_collection.name, tuple(round(math.degrees(r), 3) for r in o.rotation_euler), o.name in C.scene.objects)",
+               "read_only": true}),
+    );
+    assert!(
+        inst.text
+            .contains("('EMPTY', 'COLLECTION', 'E2E_Kit', (0.0, 0.0, 30.0), True)"),
+        "{}",
+        inst.text
+    );
+    let no_source = mcp.call("object", json!({"action": "create", "kind": "instance"}));
+    assert!(
+        no_source.error && no_source.text.contains("E2E_Kit"),
+        "{}",
+        no_source.text
+    );
+
+    // Geometry Nodes inputs by socket name and by identifier.
+    mcp.ok(
+        "exec",
+        json!({"code": "ng = D.node_groups.new('E2E_Scatter', 'GeometryNodeTree')\nng.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')\nng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')\nng.interface.new_socket('Radius', in_out='INPUT', socket_type='NodeSocketFloat')\nng.interface.new_socket('Count', in_out='INPUT', socket_type='NodeSocketInt')\ngi = ng.nodes.new('NodeGroupInput')\ngo = ng.nodes.new('NodeGroupOutput')\nline = ng.nodes.new('GeometryNodeMeshLine')\nico = ng.nodes.new('GeometryNodeMeshIcoSphere')\ninst = ng.nodes.new('GeometryNodeInstanceOnPoints')\nng.links.new(gi.outputs['Count'], line.inputs['Count'])\nng.links.new(gi.outputs['Radius'], ico.inputs['Radius'])\nng.links.new(line.outputs['Mesh'], inst.inputs['Points'])\nng.links.new(ico.outputs['Mesh'], inst.inputs['Instance'])\nng.links.new(inst.outputs['Instances'], go.inputs['Geometry'])\nng.name"}),
+    );
+    let added = mcp.ok(
+        "modifier",
+        json!({"action": "add", "objects": ["E2E_Twin"], "type": "NODES", "name": "Scatter",
+               "props": {"node_group": "E2E_Scatter", "Radius": 1.25, "count": 5}}),
+    );
+    assert!(
+        added.text.contains("Radius (Socket_") && added.text.contains("= 1.25"),
+        "{}",
+        added.text
+    );
+    let listed = mcp.ok(
+        "modifier",
+        json!({"action": "list", "objects": ["E2E_Twin"]}),
+    );
+    let radius = input(&listed, "Scatter", "Radius");
+    assert_eq!(radius["value"], json!(1.25), "{}", listed.text);
+    assert_eq!(radius["type"], "Float");
+    let count = input(&listed, "Scatter", "Count");
+    assert_eq!(count["value"], json!(5), "{}", listed.text);
+    let count_id = count["identifier"].as_str().unwrap().to_string();
+    assert!(count_id.starts_with("Socket_"), "{count_id}");
+    assert_eq!(listed.data["objects"][0]["instances"], json!(5));
+    assert_eq!(
+        listed.data["objects"][0]["modifiers"][0]["node_group"],
+        "E2E_Scatter"
+    );
+    assert!(
+        listed.text.contains("Radius [Socket_") && listed.text.contains("5 evaluated instance(s)"),
+        "{}",
+        listed.text
+    );
+
+    mcp.ok(
+        "modifier",
+        json!({"action": "set", "objects": ["E2E_Twin"], "name": "Scatter",
+               "props": {"Radius": 2.5, count_id.clone(): 7}, "render": false}),
+    );
+    let listed = mcp.ok(
+        "modifier",
+        json!({"action": "list", "objects": ["E2E_Twin"]}),
+    );
+    assert_eq!(input(&listed, "Scatter", "Radius")["value"], json!(2.5));
+    assert_eq!(input(&listed, "Scatter", "Count")["value"], json!(7));
+    assert_eq!(listed.data["objects"][0]["instances"], json!(7));
+    let scatter = &listed.data["objects"][0]["modifiers"][0];
+    assert_eq!(scatter["show_render"], false, "{}", listed.data);
+    assert_eq!(scatter["show_viewport"], true, "{}", listed.data);
+    mcp.ok(
+        "modifier",
+        json!({"action": "set", "objects": ["E2E_Twin"], "name": "Scatter", "viewport": false}),
+    );
+    let evaluated = mcp.ok(
+        "exec",
+        json!({"code": "m = D.objects['E2E_Twin'].modifiers['Scatter']\n(m.show_viewport, m.show_render)",
+               "read_only": true}),
+    );
+    assert!(
+        evaluated.text.contains("(False, False)"),
+        "{}",
+        evaluated.text
+    );
+    let wrong = mcp.call(
+        "modifier",
+        json!({"action": "set", "objects": ["E2E_Twin"], "name": "Scatter", "props": {"Density": 3}}),
+    );
+    assert!(
+        wrong.error && wrong.text.contains("Radius (Socket_") && wrong.text.contains("Count"),
+        "{}",
+        wrong.text
+    );
+    let nothing = mcp.call(
+        "modifier",
+        json!({"action": "set", "objects": ["E2E_Twin"], "name": "Scatter"}),
+    );
+    assert!(nothing.error, "{}", nothing.text);
+    // Every object with modifiers when none are named.
+    let all = mcp.ok("modifier", json!({"action": "list"}));
+    assert!(all.text.contains("E2E_Twin: 1 modifier(s)"), "{}", all.text);
+
+    // list is read-only: a read-only server may call it.
+    let mut read_only = Mcp::start_with(&["--read-only", "--pid", &pid]);
+    let seen = read_only.ok(
+        "modifier",
+        json!({"action": "list", "objects": ["E2E_Twin"]}),
+    );
+    assert!(seen.text.contains("Scatter (NODES)"), "{}", seen.text);
+    let denied = read_only.call(
+        "modifier",
+        json!({"action": "set", "objects": ["E2E_Twin"], "name": "Scatter", "viewport": true}),
+    );
+    assert!(
+        denied.error && denied.text.contains("read-only"),
+        "{}",
+        denied.text
+    );
+    drop(read_only);
+
+    mcp.ok("session", json!({"action": "close"}));
+}
