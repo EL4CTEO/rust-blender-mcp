@@ -366,6 +366,11 @@ impl BlenderServer {
                         "render start needs the server and Blender to share a disk, which a --connect session does not guarantee; use action=run, which renders inside the remote Blender.",
                     ));
                 }
+                if let Some([start, end, _]) = args.frames
+                    && end < start
+                {
+                    return Ok(error_result("frames: end is before start"));
+                }
                 let ckpt = std::env::temp_dir().join(format!(
                     "bmcp_ckpt_{}_{}.blend",
                     std::process::id(),

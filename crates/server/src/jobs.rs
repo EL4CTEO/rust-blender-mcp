@@ -131,12 +131,15 @@ impl RenderJobs {
         // The worker always writes PNG. A frame range writes one file per
         // frame, named <output><frame number>.png; the first one is reported.
         let still = png_path(&requested);
-        let output = match a.frames {
+        let (output, worker_path) = match a.frames {
             Some([first, _, _]) => {
-                let stem = still.with_extension("");
-                PathBuf::from(format!("{}{first:04}.png", stem.display()))
+                let prefix = still.with_extension("");
+                (
+                    PathBuf::from(format!("{}{first:04}.png", prefix.display())),
+                    prefix,
+                )
             }
-            None => still.clone(),
+            None => (still.clone(), still),
         };
         if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -148,7 +151,7 @@ impl RenderJobs {
             "camera": a.camera,
             "frame": a.frame,
             "frames": a.frames,
-            "output": still.with_extension("").to_string_lossy(),
+            "output": worker_path.to_string_lossy(),
         });
         let cfg_lit = serde_json::to_string(&cfg.to_string())?;
         let script = [
@@ -167,14 +170,16 @@ impl RenderJobs {
             "    if cam is None: raise RuntimeError(f\"camera not found: {cfg['camera']}\")",
             "    s.camera = cam",
             "if s.camera is None: raise RuntimeError('scene has no active camera')",
-            "s.render.use_file_extension = True",
+            // Pass the complete filename so Blender cannot replace another
+            // image extension in the requested PNG's stem.
+            "s.render.use_file_extension = False",
             "if hasattr(s.render.image_settings, 'media_type'): s.render.image_settings.media_type = 'IMAGE'",
             "s.render.image_settings.file_format = 'PNG'",
             "if cfg['frames']:",
             "    a, b, step = cfg['frames']",
             "    for f in range(int(a), int(b) + 1, max(1, int(step))):",
             "        s.frame_set(f)",
-            "        s.render.filepath = f\"{cfg['output']}{f:04d}\"",
+            "        s.render.filepath = f\"{cfg['output']}{f:04d}.png\"",
             "        bpy.ops.render.render(write_still=True)",
             "else:",
             "    if cfg['frame'] is not None: s.frame_set(int(cfg['frame']))",

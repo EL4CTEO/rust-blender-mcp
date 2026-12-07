@@ -917,7 +917,18 @@ fn async_render_job_start_poll_and_cropped_image() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
 
-    let out_path = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    let invalid = mcp.call("render", json!({"action": "start", "frames": [5, 3, 1]}));
+    assert!(
+        invalid.error && invalid.text.contains("frames: end is before start"),
+        "{}",
+        invalid.text
+    );
+    let jobs = mcp.ok("render", json!({"action": "status"}));
+    assert_eq!(jobs.data["jobs"], json!([]));
+
+    let adjacent = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    std::fs::write(&adjacent, b"preexisting output").unwrap();
+    let out_path = adjacent.with_extension("jpg.PNG");
     let started = mcp.ok(
         "render",
         json!({
@@ -949,6 +960,9 @@ fn async_render_job_start_poll_and_cropped_image() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(final_state, "succeeded", "job data: {last_data}");
+    assert_eq!(last_data["output"], json!(out_path));
+    assert!(last_data["size_bytes"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(std::fs::read(&adjacent).unwrap(), b"preexisting output");
 
     let img = mcp.ok(
         "render",
@@ -959,6 +973,7 @@ fn async_render_job_start_poll_and_cropped_image() {
     assert_eq!(img.data["preview_size"], json!([48, 32]));
 
     let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&adjacent);
     mcp.ok("session", json!({"action": "close"}));
 }
 
