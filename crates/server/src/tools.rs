@@ -4,7 +4,7 @@
 use crate::assets::{self, AssetKind};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
-use crate::sessions::{Sessions, discover};
+use crate::sessions::{ROUTE, Sessions, discover};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
@@ -169,6 +169,14 @@ impl BlenderServer {
         let mut tool_router = Self::tool_router();
         for route in tool_router.map.values_mut() {
             crate::schema::compact_tool(&mut route.attr);
+            let mut schema = route.attr.input_schema.as_ref().clone();
+            if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+                properties.insert(
+                    "instance".into(),
+                    json!({"type": "integer", "description": "Pid of the Blender instance this call is for. Default: the active instance. Pass it on every call when several agents share this server."}),
+                );
+            }
+            route.attr.input_schema = Arc::new(schema);
         }
         Self {
             sessions,
@@ -964,7 +972,14 @@ impl BlenderServer {
                 .launch(args.headless, args.file.as_deref(), args.factory_startup)
                 .await
             {
-                Ok(c) => active_result("Launched and active", &c),
+                Ok(c) => {
+                    let mut result = active_result("Launched and active", &c);
+                    result.content.push(ContentBlock::text(format!(
+                        "Pass instance={} on every call to stay on this instance when other agents share this server.",
+                        c.info.pid
+                    )));
+                    result
+                }
                 Err(e) => error_result(format!("{e:#}")),
             },
             SessionAction::Close => match self.sessions.close(args.pid).await {
@@ -1047,16 +1062,33 @@ impl ServerHandler for BlenderServer {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // Taken out here so no tool's own arguments have to know about it.
+        let instance = match request
+            .arguments
+            .as_mut()
+            .and_then(|a| a.remove("instance"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().and_then(|pid| u32::try_from(pid).ok()) {
+                Some(pid) => Some(pid),
+                None => {
+                    return Ok(error_result(
+                        "instance must be the pid of a Blender instance (session action=list shows them).",
+                    )
+                    .into());
+                }
+            },
+        };
         let cancelled = context.ct.clone();
         let turn = context.extensions.remove::<Arc<crate::order::Turn>>();
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancelled.cancelled() => Ok(error_result("Request cancelled.").into()),
-            reply = crate::order::in_turn(turn, self.tool_router.call(call)) => reply,
+            reply = ROUTE.scope(instance, crate::order::in_turn(turn, self.tool_router.call(call))) => reply,
         }
     }
 

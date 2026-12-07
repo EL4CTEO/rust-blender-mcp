@@ -3,6 +3,7 @@
 use crate::client::{CallError, Client};
 use anyhow::{Context, anyhow, bail};
 use bmcp_proto::{ExecPolicy, InstanceFile, Op, TCP_LISTEN_ENV, app_dir, instances_dir};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -44,6 +45,18 @@ pub struct Sessions {
     active: Mutex<Option<Arc<Client>>>,
     lifecycle: Mutex<()>,
     children: std::sync::Mutex<Vec<tokio::process::Child>>,
+    /// Open connections by pid. A headless instance exits 2 s after its last
+    /// connection drops, so each one is held here while another is active.
+    kept: std::sync::Mutex<HashMap<u32, Arc<Client>>>,
+}
+
+tokio::task_local! {
+    /// The instance the current tool call names, instead of the active one.
+    pub static ROUTE: Option<u32>;
+}
+
+fn routed_pid() -> Option<u32> {
+    ROUTE.try_with(|pid| *pid).ok().flatten()
 }
 
 pub const BRIDGE_MODULE: &str = "bmcp_bridge";
@@ -303,7 +316,32 @@ impl Sessions {
             active: Mutex::new(None),
             lifecycle: Mutex::new(()),
             children: Default::default(),
+            kept: Default::default(),
         }
+    }
+
+    fn kept(&self, pid: u32) -> Option<Arc<Client>> {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|_, c| !c.is_closed());
+        kept.get(&pid).cloned()
+    }
+
+    /// The connection to one instance, leaving the active one as it is.
+    async fn instance(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
+        self.check_pid(pid)?;
+        if self.cfg.remote.is_some() {
+            self.check_local("address an instance by pid")?;
+        }
+        if let Some(client) = self.kept(pid) {
+            return Ok(client);
+        }
+        let info = discover()
+            .into_iter()
+            .find(|i| i.pid == pid)
+            .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
+        let client = self.connect(info).await?;
+        self.kept.lock().unwrap().insert(pid, client.clone());
+        Ok(client)
     }
 
     async fn connect(&self, info: InstanceFile) -> anyhow::Result<Arc<Client>> {
@@ -339,6 +377,9 @@ impl Sessions {
 
     /// The connection tools should use, connecting on demand.
     pub async fn client(&self) -> anyhow::Result<Arc<Client>> {
+        if let Some(pid) = routed_pid() {
+            return self.instance(pid).await;
+        }
         let mut active = self.active.lock().await;
         if let Some(c) = active.as_ref().filter(|c| !c.is_closed()) {
             return Ok(c.clone());
@@ -408,11 +449,7 @@ impl Sessions {
         {
             return Ok(client.clone());
         }
-        let info = discover()
-            .into_iter()
-            .find(|i| i.pid == pid)
-            .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
-        let client = self.connect(info).await?;
+        let client = self.instance(pid).await?;
         *active = Some(client.clone());
         Ok(client)
     }
@@ -431,10 +468,13 @@ impl Sessions {
         let _lifecycle = self.lifecycle.lock().await;
         let pid = match pid {
             Some(pid) => pid,
-            None => self
-                .active_pid()
-                .await
-                .context("No active Blender to close.")?,
+            None => match routed_pid() {
+                Some(pid) => pid,
+                None => self
+                    .active_pid()
+                    .await
+                    .context("No active Blender to close.")?,
+            },
         };
         self.check_pid(pid)?;
         if !self
@@ -450,13 +490,10 @@ impl Sessions {
         }
         let client = match self.active.lock().await.as_ref() {
             Some(c) if c.info.pid == pid && !c.is_closed() => c.clone(),
-            _ => {
-                let info = discover()
-                    .into_iter()
-                    .find(|i| i.pid == pid)
-                    .context("Blender is no longer available.")?;
-                self.connect(info).await?
-            }
+            _ => self
+                .instance(pid)
+                .await
+                .context("Blender is no longer available.")?,
         };
         match client.call(Op::Shutdown, None).await {
             Ok(_) => {}
@@ -473,6 +510,7 @@ impl Sessions {
             *active = None;
         }
         drop(active);
+        self.kept.lock().unwrap().remove(&pid);
         tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
             .context("Blender accepted shutdown but took too long to exit.")??;
@@ -554,6 +592,7 @@ impl Sessions {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let client = self.connect(info).await?;
+        self.kept.lock().unwrap().insert(pid, client.clone());
         // Headless instances are this server's to clean up; an interactive
         // one is the user's and outlives it.
         if headless {

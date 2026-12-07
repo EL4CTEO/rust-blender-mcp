@@ -23,5 +23,6 @@ Conventions
 - Units are metres unless scene says otherwise. Z is up, -Y is front.
 - The object tool takes rotations in degrees. Raw properties (set, animate, exec) are in radians, as Blender stores them.
 - Objects, materials and node ids are addressed by name; object lists also take globs such as "Wall*". inspect, set and animate address things as "kind:Name" or a path under bpy.data.
+- Every tool takes an optional instance (a Blender pid) that sends that one call to that instance, whichever is active. When several agents share this server, each launches its own instance and passes instance on every call.
 - A session can be interactive (the user sees every change and may be working too) or headless. If no Blender is running, call session with action=launch (not available when the server was started with --connect).
 - Never discard the user's unsaved work: file refuses to open or reset over unsaved changes unless told to, and file save_copy makes a checkpoint without touching the working file. With atomic=true a failed save never damages an existing file; file validate (cold_reopen=true) proves a .blend opens in a fresh Blender, and file diff lists what changed since a checkpoint.

@@ -6185,3 +6185,42 @@ len(D.objects)"}),
     strict.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two agents on one server: instance sends a call to the instance it names,
+/// and an instance that is not the active one stays alive.
+#[test]
+#[ignore = "needs Blender installed"]
+fn instance_argument_routes_a_call_whatever_is_active() {
+    let mut mcp = Mcp::start();
+    let launch = json!({"action": "launch", "headless": true, "factory_startup": true});
+    let first = mcp.ok("session", launch.clone()).data["pid"]
+        .as_u64()
+        .unwrap();
+    let second = mcp.ok("session", launch).data["pid"].as_u64().unwrap();
+    // An instance without a connection exits after 2 s.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_First", "instance": first}),
+    );
+    let on_first = mcp.ok("scene", json!({"instance": first}));
+    assert!(on_first.text.contains("E2E_First"), "{}", on_first.text);
+    // The second instance is still the active one, and did not get the cube.
+    let on_second = mcp.ok("scene", json!({}));
+    assert!(!on_second.text.contains("E2E_First"), "{}", on_second.text);
+    let listed = mcp.ok("session", json!({"action": "list"}));
+    assert_eq!(listed.data["active_pid"].as_u64(), Some(second));
+
+    let bad = mcp.call("scene", json!({"instance": "first"}));
+    assert!(bad.error && bad.text.contains("pid"), "{}", bad.text);
+    let gone = mcp.call("scene", json!({"instance": 1}));
+    assert!(
+        gone.error && gone.text.contains("no instance"),
+        "{}",
+        gone.text
+    );
+
+    mcp.ok("session", json!({"action": "close", "instance": first}));
+    mcp.ok("session", json!({"action": "close"}));
+}
