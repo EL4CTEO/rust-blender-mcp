@@ -72,9 +72,8 @@ impl Op {
     /// True when the operation can change the scene or write to disk.
     pub fn mutates(&self) -> bool {
         match self {
-            Op::Ping | Op::Shutdown | Op::Scene(_) | Op::Inspect(_) | Op::Docs(_) | Op::Look(_) => {
-                false
-            }
+            Op::Ping | Op::Shutdown | Op::Inspect(_) | Op::Docs(_) | Op::Look(_) => false,
+            Op::Scene(a) => !is_list(&a.view_layer_action),
             Op::MeshGet(_) | Op::Check(_) | Op::Measure(_) => false,
             Op::Material(a) => !matches!(a.action, MaterialAction::List),
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
@@ -83,11 +82,12 @@ impl Op {
             | Op::Modifier(_)
             | Op::MeshEdit(_)
             | Op::Uv(_)
-            | Op::Bake(_)
-            | Op::Stage(_) => true,
+            | Op::Bake(_) => true,
+            // Plain staging always changes the scene; only listing viewpoints reads.
+            Op::Stage(a) => a.viewpoint_action.is_none() || !is_list(&a.viewpoint_action),
             Op::Exec(a) => !a.read_only,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
-            Op::File(a) => !matches!(a.action, FileAction::Info),
+            Op::File(a) => !matches!(a.action, FileAction::Info | FileAction::Validate),
             Op::Render(_)
             | Op::MeshSet(_)
             | Op::Export(_)
@@ -96,6 +96,15 @@ impl Op {
             | Op::Asset(_) => true,
         }
     }
+}
+
+/// True when an optional sub-action is absent or only reads ("list").
+/// Anything else counts as a change, so an unknown action fails closed in
+/// read-only mode.
+fn is_list(action: &Option<String>) -> bool {
+    action
+        .as_deref()
+        .is_none_or(|a| a.trim().eq_ignore_ascii_case("list"))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +153,24 @@ pub struct SceneArgs {
     /// Objects to skip, for paging.
     #[serde(default)]
     pub offset: usize,
+    /// View layers instead of the overview: list (layers, active one,
+    /// material override, per-collection exclude/holdout/indirect_only),
+    /// create, activate, set (material_override and/or collection_flags on
+    /// `collection`) or delete. Only list leaves the scene unchanged.
+    #[serde(default)]
+    pub view_layer_action: Option<String>,
+    /// The view layer to create, activate, set or delete. For set and list:
+    /// default the active one.
+    #[serde(default)]
+    pub view_layer: Option<String>,
+    /// For set: {"exclude": bool, "holdout": bool, "indirect_only": bool}
+    /// applied to `collection` in the view layer.
+    #[serde(default)]
+    pub collection_flags: Map<String, Value>,
+    /// For set: material that replaces every material in the view layer,
+    /// "" to clear it.
+    #[serde(default)]
+    pub material_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -497,6 +524,10 @@ pub enum FileAction {
     SaveCopy,
     /// Start from the default scene.
     New,
+    /// Check a .blend on disk (default: the current file): size, header and
+    /// SHA-256; with cold_reopen, also open it in a separate background
+    /// Blender and report what it contains. Changes nothing.
+    Validate,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -510,6 +541,15 @@ pub struct FileArgs {
     /// For open and new: proceed even if the current file has unsaved changes.
     #[serde(default)]
     pub discard_changes: bool,
+    /// For save_as and save_copy: write to a temporary file next to path,
+    /// check it, then rename it over path, so a failed save never damages
+    /// an existing file.
+    #[serde(default)]
+    pub atomic: bool,
+    /// For validate: also open the file in a fresh background Blender to
+    /// prove it loads (takes a few seconds).
+    #[serde(default)]
+    pub cold_reopen: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -962,6 +1002,15 @@ pub struct StageArgs {
     /// [width, height] in pixels.
     #[serde(default)]
     pub resolution: Option<[u32; 2]>,
+    /// Saved viewpoints, stored in the .blend: save (the scene camera's
+    /// pose, lens, shift, clipping, depth of field, resolution and colour
+    /// management), load (restore all of it), list, or delete. Runs after
+    /// any staging given in the same call.
+    #[serde(default)]
+    pub viewpoint_action: Option<String>,
+    /// Name of the viewpoint to save, load or delete.
+    #[serde(default)]
+    pub viewpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -993,4 +1042,58 @@ pub struct MeasureArgs {
     /// For raycast. Default straight down.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(action: Option<&str>) -> Op {
+        Op::Scene(SceneArgs {
+            view_layer_action: action.map(String::from),
+            ..Default::default()
+        })
+    }
+
+    fn stage(action: Option<&str>) -> Op {
+        Op::Stage(StageArgs {
+            viewpoint_action: action.map(String::from),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn only_listing_sub_actions_are_read_only() {
+        assert!(!scene(None).mutates());
+        assert!(!scene(Some("list")).mutates());
+        assert!(!scene(Some(" LIST ")).mutates());
+        for action in ["create", "activate", "set", "delete", "bogus"] {
+            assert!(scene(Some(action)).mutates(), "{action}");
+        }
+        assert!(stage(None).mutates());
+        assert!(!stage(Some("list")).mutates());
+        for action in ["save", "load", "delete", "bogus"] {
+            assert!(stage(Some(action)).mutates(), "{action}");
+        }
+        let file = |action| {
+            Op::File(FileArgs {
+                action,
+                ..Default::default()
+            })
+        };
+        assert!(!file(FileAction::Validate).mutates());
+        assert!(!file(FileAction::Info).mutates());
+        assert!(file(FileAction::SaveCopy).mutates());
+    }
+
+    #[test]
+    fn new_arguments_are_optional() {
+        let a: SceneArgs = serde_json::from_str("{}").unwrap();
+        assert!(a.view_layer_action.is_none() && a.collection_flags.is_empty());
+        let s: StageArgs = serde_json::from_str("{}").unwrap();
+        assert!(s.viewpoint_action.is_none() && s.viewpoint.is_none());
+        let f: FileArgs = serde_json::from_str(r#"{"action": "validate"}"#).unwrap();
+        assert_eq!(f.action, FileAction::Validate);
+        assert!(!f.atomic && !f.cold_reopen);
+    }
 }

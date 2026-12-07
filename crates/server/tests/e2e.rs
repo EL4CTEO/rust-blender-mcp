@@ -646,3 +646,314 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // View layers: two collections and an override material to flag.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "QA_Prop", "collection": "QA_Props"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "sphere", "name": "QA_Ghost", "collection": "QA_Hidden"}),
+    );
+    mcp.ok(
+        "material",
+        json!({"name": "QA_Clay", "base_color": [0.8, 0.8, 0.8]}),
+    );
+    let before = mcp.ok("scene", json!({"view_layer_action": "list"}));
+    let original = before.data["active"].as_str().unwrap().to_string();
+    assert_eq!(
+        before.data["view_layers"].as_array().unwrap().len(),
+        1,
+        "{}",
+        before.text
+    );
+    let created = mcp.ok(
+        "scene",
+        json!({"view_layer_action": "create", "view_layer": "QA_Layer"}),
+    );
+    assert!(created.text.contains("QA_Layer"), "{}", created.text);
+    let duplicate = mcp.call(
+        "scene",
+        json!({"view_layer_action": "create", "view_layer": "QA_Layer"}),
+    );
+    assert!(
+        duplicate.error && duplicate.text.contains("already exists"),
+        "{}",
+        duplicate.text
+    );
+    mcp.ok(
+        "scene",
+        json!({"view_layer_action": "set", "view_layer": "QA_Layer", "collection": "QA_Props",
+               "collection_flags": {"holdout": true}, "material_override": "QA_Clay"}),
+    );
+    mcp.ok(
+        "scene",
+        json!({"view_layer_action": "set", "view_layer": "QA_Layer", "collection": "QA_Hidden",
+               "collection_flags": {"exclude": true}}),
+    );
+    let bad_flag = mcp.call(
+        "scene",
+        json!({"view_layer_action": "set", "view_layer": "QA_Layer", "collection": "QA_Props",
+               "collection_flags": {"visible": false}}),
+    );
+    assert!(
+        bad_flag.error && bad_flag.text.contains("indirect_only"),
+        "{}",
+        bad_flag.text
+    );
+    mcp.ok(
+        "scene",
+        json!({"view_layer_action": "activate", "view_layer": "QA_Layer"}),
+    );
+    let listed = mcp.ok("scene", json!({"view_layer_action": "list"}));
+    assert_eq!(listed.data["active"], "QA_Layer", "{}", listed.text);
+    let layers = listed.data["view_layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2, "{}", listed.text);
+    let qa = layers.iter().find(|l| l["name"] == "QA_Layer").unwrap();
+    assert_eq!(qa["material_override"], "QA_Clay");
+    let flags = |name: &str| {
+        qa["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing: {}", listed.text))
+    };
+    assert_eq!(flags("QA_Props")["holdout"], true);
+    assert_eq!(flags("QA_Props")["exclude"], false);
+    assert_eq!(flags("QA_Hidden")["exclude"], true);
+    let first = layers.iter().find(|l| l["name"] == original).unwrap();
+    assert_eq!(first["material_override"], Value::Null);
+    assert!(
+        first["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["exclude"] == false && c["holdout"] == false),
+        "{}",
+        listed.text
+    );
+    mcp.ok(
+        "scene",
+        json!({"view_layer_action": "activate", "view_layer": original}),
+    );
+    mcp.ok(
+        "scene",
+        json!({"view_layer_action": "delete", "view_layer": "QA_Layer"}),
+    );
+    let after = mcp.ok("scene", json!({"view_layer_action": "list"}));
+    assert_eq!(after.data["active"], json!(original), "{}", after.text);
+    assert_eq!(after.data["view_layers"].as_array().unwrap().len(), 1);
+    let last = mcp.call(
+        "scene",
+        json!({"view_layer_action": "delete", "view_layer": original}),
+    );
+    assert!(
+        last.error && last.text.contains("only view layer"),
+        "{}",
+        last.text
+    );
+
+    // Saved viewpoints: save, disturb everything, load, compare exactly.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "camera", "name": "QA_Cam",
+               "location": [6.5, -5.25, 3.75], "rotation": [68.0, 0.0, 49.5]}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {
+            "camera": "QA_Cam", "render.resolution_x": 640, "render.resolution_y": 360,
+            "view_settings.exposure": 0.5}}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "object:QA_Cam", "values": {
+            "data.lens": 35.0, "data.shift_x": 0.125, "data.clip_end": 250.0,
+            "data.dof.use_dof": true, "data.dof.focus_distance": 4.5}}),
+    );
+    let saved = mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "Hero_A"}),
+    );
+    let hero = saved.data["viewpoints"]["Hero_A"].clone();
+    assert_eq!(hero["camera"], "QA_Cam", "{}", saved.text);
+    assert_eq!(hero["resolution_x"], 640);
+    assert_eq!(hero["lens"], 35.0);
+    let matrix = hero["matrix_world"].clone();
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["QA_Cam"],
+               "location": [-2.0, 3.0, 9.0], "rotation": [10.0, 20.0, 30.0]}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {
+            "render.resolution_x": 1024, "render.resolution_y": 1024,
+            "view_settings.exposure": -1.0}}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "object:QA_Cam", "values": {"data.lens": 85.0, "data.shift_x": 0.0,
+               "data.dof.use_dof": false}}),
+    );
+    let listed = mcp.ok("stage", json!({"viewpoint_action": "list"}));
+    assert!(listed.text.contains("Hero_A"), "{}", listed.text);
+    let loaded = mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "load", "viewpoint": "Hero_A"}),
+    );
+    assert!(
+        loaded.text.contains("Loaded viewpoint Hero_A"),
+        "{}",
+        loaded.text
+    );
+    let check = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": format!(
+            "o = D.objects['QA_Cam']\nexp = {matrix}\nerr = max(abs(o.matrix_world[i][j] - exp[i][j]) for i in range(4) for j in range(4))\n\
+             (err < 1e-6, C.scene.camera.name, C.scene.render.resolution_x, C.scene.render.resolution_y, \
+             o.data.lens, round(o.data.shift_x, 6), o.data.clip_end, o.data.dof.use_dof, \
+             round(o.data.dof.focus_distance, 6), C.scene.view_settings.exposure)"
+        )}),
+    );
+    assert!(
+        check
+            .text
+            .contains("(True, 'QA_Cam', 640, 360, 35.0, 0.125, 250.0, True, 4.5, 0.5)"),
+        "{}",
+        check.text
+    );
+    let missing = mcp.call(
+        "stage",
+        json!({"viewpoint_action": "load", "viewpoint": "Nope"}),
+    );
+    assert!(
+        missing.error && missing.text.contains("Hero_A"),
+        "{}",
+        missing.text
+    );
+
+    // Atomic checkpoint over an existing file, then a cold reopen.
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_atomic_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("checkpoint.blend");
+    std::fs::write(&path, b"an older checkpoint").unwrap();
+    let path_str = path.to_str().unwrap();
+    let saved = mcp.ok(
+        "file",
+        json!({"action": "save_copy", "path": path_str, "atomic": true}),
+    );
+    assert_eq!(saved.data["atomic"], true, "{}", saved.text);
+    let bytes = std::fs::read(&path).unwrap();
+    // Plain, or zstd-compressed when Blender's preferences compress files.
+    assert!(
+        bytes.starts_with(b"BLENDER") || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+        "{}",
+        saved.text
+    );
+    assert!(
+        saved.data["header"]
+            .as_str()
+            .unwrap()
+            .starts_with("BLENDER"),
+        "{}",
+        saved.text
+    );
+    assert_eq!(saved.data["size_bytes"], bytes.len());
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "checkpoint.blend")
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    let info = mcp.ok("file", json!({}));
+    assert!(info.text.contains("<never saved>"), "{}", info.text);
+
+    let counts = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "(len(D.objects), len(C.scene.objects), C.scene.render.engine)"}),
+    );
+    let validated = mcp.ok(
+        "file",
+        json!({"action": "validate", "path": path_str, "cold_reopen": true}),
+    );
+    let report = &validated.data;
+    assert_eq!(report["valid"], true, "{}", validated.text);
+    assert_eq!(report["sha256"], saved.data["sha256"]);
+    assert_eq!(report["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(report["header"], saved.data["header"]);
+    let cold = &report["cold_reopen"];
+    assert_eq!(cold["active_camera"], "QA_Cam", "{}", validated.text);
+    assert_eq!(cold["missing_images"], 0);
+    assert!(
+        counts.text.contains(&format!(
+            "({}, {}, '{}')",
+            cold["objects"],
+            cold["scene_objects"],
+            cold["engine"].as_str().unwrap()
+        )),
+        "live {} vs cold {}",
+        counts.text,
+        validated.text
+    );
+
+    println!("{}", validated.text);
+
+    // save_as atomic adopts the path; validate then defaults to that file.
+    let working = dir.join("working.blend");
+    let adopted = mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": working.to_str().unwrap(), "atomic": true}),
+    );
+    assert_eq!(adopted.data["atomic"], true, "{}", adopted.text);
+    let info = mcp.ok("file", json!({}));
+    assert!(
+        info.text.contains("working.blend") && info.text.contains("unsaved changes: no"),
+        "{}",
+        info.text
+    );
+    let current = mcp.ok("file", json!({"action": "validate"}));
+    assert_eq!(current.data["valid"], true, "{}", current.text);
+    assert_eq!(current.data["sha256"].as_str().unwrap().len(), 64);
+
+    // A damaged file is reported, not opened.
+    let broken = dir.join("broken.blend");
+    std::fs::write(&broken, b"not a blend file").unwrap();
+    let bad = mcp.ok(
+        "file",
+        json!({"action": "validate", "path": broken.to_str().unwrap(), "cold_reopen": true}),
+    );
+    assert_eq!(bad.data["valid"], false, "{}", bad.text);
+
+    // A save that cannot be put in place fails cleanly: the target is left
+    // as it was and no temporary file remains.
+    let occupied = dir.join("occupied.blend");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("keep.txt"), b"keep").unwrap();
+    let refused = mcp.call(
+        "file",
+        json!({"action": "save_copy", "path": occupied.to_str().unwrap(), "atomic": true}),
+    );
+    assert!(refused.error, "{}", refused.text);
+    assert_eq!(std::fs::read(occupied.join("keep.txt")).unwrap(), b"keep");
+    let stray: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(stray.is_empty(), "temporary files left: {stray:?}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}

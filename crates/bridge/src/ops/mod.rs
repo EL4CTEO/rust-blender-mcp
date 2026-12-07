@@ -76,7 +76,11 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
         Op::Ping => Ok(Reply::text("pong")),
         Op::Shutdown => Ok(Reply::text("shutting down")),
         Op::Exec(a) => exec::run(py, job, a),
-        Op::Scene(a) => scene::run(py, a),
+        Op::Scene(a) if a.view_layer_action.is_none() => scene::run(py, a),
+        Op::Scene(a) if job.op.mutates() => {
+            transaction(py, "view_layer", || scene::view_layers(py, a))
+        }
+        Op::Scene(a) => scene::view_layers(py, a),
         Op::Inspect(a) => inspect::run(py, a),
         Op::Docs(a) => docs::run(py, a),
         Op::Look(a) => look::run(py, a),
@@ -105,7 +109,8 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
         Op::Bake(a) => transaction(py, "bake", || bake::run(py, a)),
         Op::Animate(a) if matches!(a.action, bmcp_proto::AnimateAction::Get) => animate::run(py, a),
         Op::Animate(a) => transaction(py, "animate", || animate::run(py, a)),
-        Op::Stage(a) => transaction(py, "stage", || stage::run(py, a)),
+        Op::Stage(a) if job.op.mutates() => transaction(py, "stage", || stage::run(py, a)),
+        Op::Stage(a) => stage::run(py, a),
         Op::Measure(a) => {
             let ov = ctx::enter(py)?;
             let result = measure::run(py, a);

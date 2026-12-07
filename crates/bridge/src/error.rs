@@ -47,6 +47,11 @@ pub fn describe(py: Python<'_>, e: &PyErr) -> String {
 }
 
 impl OpErr {
+    /// The message alone, for errors folded into a larger reply.
+    pub fn message(self, py: Python<'_>) -> String {
+        self.into_failure(py).message
+    }
+
     pub fn into_failure(self, py: Python<'_>) -> Failure {
         match self {
             OpErr::Fail(f) => f,

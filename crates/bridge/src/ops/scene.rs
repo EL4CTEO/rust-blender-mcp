@@ -1,11 +1,12 @@
 //! Compact scene summary: a header and one line per object.
 
-use crate::error::OpResult;
+use crate::error::{OpErr, OpResult, invalid};
 use crate::lookup::{by_name, glob};
 use crate::px::{Obj, Px, bpy, num};
 use crate::rna::floats;
 use bmcp_proto::{Reply, SceneArgs};
 use pyo3::prelude::*;
+use serde_json::{Value, json};
 
 const DEFAULT_FIELDS: &[&str] = &["loc", "dims", "geo", "mats", "mods", "parent"];
 
@@ -311,4 +312,269 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         }
     }
     Ok(Reply::text(out))
+}
+
+/// Per-collection flags a view layer can set on its layer collections.
+const LAYER_FLAGS: &[&str] = &["exclude", "holdout", "indirect_only"];
+
+/// The view layer the user sees: the one of the first window showing the
+/// current scene, else the context's.
+fn active_view_layer<'py>(py: Python<'py>) -> PyResult<Obj<'py>> {
+    let bpy = bpy(py)?;
+    let scene = bpy.path("context.scene")?;
+    let scene_name = scene.string("name")?;
+    for window in bpy.path("context.window_manager.windows")?.each()? {
+        if window.g("scene")?.string("name")? == scene_name {
+            return window.g("view_layer");
+        }
+    }
+    bpy.path("context.view_layer")
+}
+
+/// The layer collection of `name` in a view layer's tree.
+fn find_layer_collection<'py>(lc: &Obj<'py>, name: &str) -> PyResult<Option<Obj<'py>>> {
+    if lc.string("name")? == name {
+        return Ok(Some(lc.clone()));
+    }
+    for child in lc.g("children")?.each()? {
+        if let Some(found) = find_layer_collection(&child, name)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn layer_collections(
+    lc: &Obj<'_>,
+    depth: usize,
+    rows: &mut Vec<Value>,
+    lines: &mut Vec<String>,
+) -> PyResult<()> {
+    let name = lc.string("name")?;
+    let mut row = json!({"name": name, "depth": depth});
+    let mut on = Vec::new();
+    for flag in LAYER_FLAGS {
+        let value = lc.b(flag)?;
+        row[*flag] = json!(value);
+        if value {
+            on.push(*flag);
+        }
+    }
+    lines.push(format!(
+        "    {}{}{}",
+        "  ".repeat(depth),
+        name,
+        if on.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", on.join(", "))
+        }
+    ));
+    rows.push(row);
+    for child in lc.g("children")?.each()? {
+        layer_collections(&child, depth + 1, rows, lines)?;
+    }
+    Ok(())
+}
+
+fn list_view_layers(py: Python<'_>, only: Option<&str>) -> OpResult {
+    let scene = bpy(py)?.path("context.scene")?;
+    let layers = scene.g("view_layers")?;
+    let active = active_view_layer(py)?.string("name")?;
+    if let Some(name) = only {
+        by_name(&layers, "view layer", name)?;
+    }
+    let mut out = format!(
+        "view layers of scene \"{}\" ({}), active {active}:\n",
+        scene.string("name")?,
+        layers.len()?
+    );
+    let mut rows = Vec::new();
+    for vl in layers.each()? {
+        let name = vl.string("name")?;
+        if only.is_some_and(|o| o != name) {
+            continue;
+        }
+        let material = vl
+            .opt("material_override")?
+            .map(|m| m.string("name"))
+            .transpose()?;
+        out.push_str(&format!(
+            "{} {name}  render {}  material override {}\n",
+            if name == active { "*" } else { "-" },
+            if vl.b("use")? { "on" } else { "off" },
+            material.as_deref().unwrap_or("none"),
+        ));
+        let mut collections = Vec::new();
+        let mut lines = Vec::new();
+        layer_collections(&vl.g("layer_collection")?, 0, &mut collections, &mut lines)?;
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        rows.push(json!({
+            "name": name,
+            "active": name == active,
+            "use": vl.b("use")?,
+            "material_override": material,
+            "collections": collections,
+        }));
+    }
+    Ok(Reply {
+        text: out,
+        data: Some(json!({"active": active, "view_layers": rows})),
+        ..Default::default()
+    })
+}
+
+fn activate(py: Python<'_>, vl: &Obj<'_>) -> Result<(), OpErr> {
+    let bpy = bpy(py)?;
+    let scene_name = bpy.path("context.scene")?.string("name")?;
+    let mut switched = 0;
+    for window in bpy.path("context.window_manager.windows")?.each()? {
+        if window.g("scene")?.string("name")? == scene_name {
+            window.setattr("view_layer", vl)?;
+            switched += 1;
+        }
+    }
+    if switched == 0 {
+        return Err(invalid(
+            "no window shows this scene, so there is no active view layer to switch",
+        ));
+    }
+    Ok(())
+}
+
+/// material_override and collection_flags on one view layer.
+fn set_view_layer(
+    py: Python<'_>,
+    vl: &Obj<'_>,
+    a: &SceneArgs,
+    done: &mut Vec<String>,
+) -> Result<(), OpErr> {
+    if let Some(m) = &a.material_override {
+        if m.is_empty() {
+            vl.setattr("material_override", py.None())?;
+            done.push("material override cleared".into());
+        } else {
+            let mat = by_name(&bpy(py)?.path("data.materials")?, "material", m)?;
+            vl.setattr("material_override", &mat)?;
+            done.push(format!("material override {m}"));
+        }
+    }
+    if !a.collection_flags.is_empty() {
+        if let Some(unknown) = a
+            .collection_flags
+            .keys()
+            .find(|k| !LAYER_FLAGS.contains(&k.as_str()))
+        {
+            return Err(invalid(format!(
+                "unknown collection flag '{unknown}' ({})",
+                LAYER_FLAGS.join(", ")
+            )));
+        }
+        let coll = a.collection.as_deref().ok_or_else(|| {
+            invalid("collection_flags needs `collection`: the collection to set them on")
+        })?;
+        let root = vl.g("layer_collection")?;
+        let lc = find_layer_collection(&root, coll)?.ok_or_else(|| {
+            let mut rows = Vec::new();
+            let mut lines = Vec::new();
+            let _ = layer_collections(&root, 0, &mut rows, &mut lines);
+            let names: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r["name"].as_str().map(String::from))
+                .collect();
+            invalid(format!(
+                "no collection '{coll}' in view layer '{}'. Collections: {}",
+                vl.string("name").unwrap_or_default(),
+                names.join(", ")
+            ))
+        })?;
+        // Apply in a fixed order: exclude first, as it governs the others.
+        for flag in LAYER_FLAGS {
+            let Some(value) = a.collection_flags.get(*flag) else {
+                continue;
+            };
+            let value = value
+                .as_bool()
+                .ok_or_else(|| invalid(format!("collection_flags.{flag} must be true or false")))?;
+            lc.setattr(*flag, value).map_err(|e| {
+                invalid(format!(
+                    "cannot set {flag} on '{coll}': {}",
+                    crate::error::describe(py, &e)
+                ))
+            })?;
+            done.push(format!("{coll} {flag}={value}"));
+        }
+    }
+    Ok(())
+}
+
+/// scene with view_layer_action: list, create, activate, set or delete.
+pub fn view_layers(py: Python<'_>, a: &SceneArgs) -> OpResult {
+    let action = a
+        .view_layer_action
+        .as_deref()
+        .unwrap_or("list")
+        .trim()
+        .to_lowercase();
+    let scene = bpy(py)?.path("context.scene")?;
+    let layers = scene.g("view_layers")?;
+    let name = a.view_layer.as_deref();
+    let need_name = || name.ok_or_else(|| invalid(format!("{action} needs view_layer")));
+    let mut done = Vec::new();
+    match action.as_str() {
+        "list" => return list_view_layers(py, name),
+        "create" => {
+            let name = need_name()?;
+            if !layers.call_method1("get", (name,))?.is_none() {
+                return Err(invalid(format!("view layer '{name}' already exists")));
+            }
+            let vl = layers.call_method1("new", (name,))?;
+            done.push(format!("created view layer {}", vl.string("name")?));
+            set_view_layer(py, &vl, a, &mut done)?;
+        }
+        "activate" => {
+            let vl = by_name(&layers, "view layer", need_name()?)?;
+            activate(py, &vl)?;
+            done.push(format!("active view layer {}", vl.string("name")?));
+        }
+        "set" => {
+            if a.material_override.is_none() && a.collection_flags.is_empty() {
+                return Err(invalid(
+                    "set needs material_override and/or collection_flags (with collection)",
+                ));
+            }
+            let vl = match name {
+                Some(n) => by_name(&layers, "view layer", n)?,
+                None => active_view_layer(py)?,
+            };
+            done.push(format!("view layer {}", vl.string("name")?));
+            set_view_layer(py, &vl, a, &mut done)?;
+        }
+        "delete" => {
+            let vl = by_name(&layers, "view layer", need_name()?)?;
+            if layers.len()? < 2 {
+                return Err(invalid("cannot delete the only view layer of the scene"));
+            }
+            let was_active = active_view_layer(py)?.string("name")? == vl.string("name")?;
+            layers.call_method1("remove", (&vl,))?;
+            done.push(format!("deleted view layer {}", need_name()?));
+            if was_active {
+                done.push(format!(
+                    "active view layer now {}",
+                    active_view_layer(py)?.string("name")?
+                ));
+            }
+        }
+        other => {
+            return Err(invalid(format!(
+                "unknown view_layer_action '{other}' (list, create, activate, set, delete)"
+            )));
+        }
+    }
+    let mut reply = list_view_layers(py, None)?;
+    reply.text = format!("{}.\n{}", done.join("; "), reply.text);
+    Ok(reply)
 }

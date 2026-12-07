@@ -9,7 +9,7 @@ use crate::px::{Obj, Px, bpy, num};
 use crate::{kwargs, lookup};
 use bmcp_proto::{MaterialArgs, NodeSpec, Reply, StageArgs};
 use pyo3::prelude::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const LIGHTS: &[&str] = &["Stage_Key", "Stage_Fill", "Stage_Rim", "Stage_Sun"];
 
@@ -152,19 +152,38 @@ fn set_world(
 }
 
 pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
-    if a.camera.is_none()
-        && a.lighting.is_none()
-        && a.world.is_none()
-        && a.world_strength.is_none()
-        && a.ground.is_none()
-        && a.engine.is_none()
-        && a.samples.is_none()
-        && a.resolution.is_none()
-    {
+    let staging = a.camera.is_some()
+        || a.lighting.is_some()
+        || a.world.is_some()
+        || a.world_strength.is_some()
+        || a.ground.is_some()
+        || a.engine.is_some()
+        || a.samples.is_some()
+        || a.resolution.is_some();
+    let Some(action) = &a.viewpoint_action else {
+        if !staging {
+            return Err(invalid(
+                "nothing to do: give camera, lighting, world, ground, engine, samples, resolution or viewpoint_action",
+            ));
+        }
+        return stage(py, a);
+    };
+    let action = action.trim().to_lowercase();
+    if !staging {
+        return viewpoints(py, &action, a.viewpoint.as_deref());
+    }
+    if action == "list" {
         return Err(invalid(
-            "nothing to do: give camera, lighting, world, ground, engine, samples or resolution",
+            "viewpoint_action=list only reads: call it without camera, lighting, world, ground, engine, samples or resolution",
         ));
     }
+    let staged = stage(py, a)?;
+    let mut reply = viewpoints(py, &action, a.viewpoint.as_deref())?;
+    reply.text = format!("{}\n{}", staged.text, reply.text);
+    Ok(reply)
+}
+
+fn stage(py: Python<'_>, a: &StageArgs) -> OpResult {
     let bpy = bpy(py)?;
     let data = bpy.g("data")?;
     let scene = bpy.path("context.scene")?;
@@ -424,4 +443,276 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
     }
     update(py);
     Ok(Reply::text(format!("Staged: {}.", done.join("; "))))
+}
+
+/// Scene custom property holding the saved viewpoints as a JSON object
+/// keyed by name.
+const VIEWPOINTS: &str = "_bmcp_viewpoints";
+
+fn read_viewpoints(scene: &Obj<'_>) -> Result<Map<String, Value>, OpErr> {
+    let raw = scene.call_method1("get", (VIEWPOINTS,))?;
+    if raw.is_none() {
+        return Ok(Map::new());
+    }
+    let text: String = raw.extract().map_err(|_| {
+        invalid(format!(
+            "the scene property {VIEWPOINTS} is not a JSON string; remove or fix it"
+        ))
+    })?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(invalid(format!(
+            "the scene property {VIEWPOINTS} is not a JSON object; remove or fix it"
+        ))),
+    }
+}
+
+fn write_viewpoints(scene: &Obj<'_>, map: &Map<String, Value>) -> PyResult<()> {
+    if map.is_empty() {
+        if scene.call_method1("get", (VIEWPOINTS,))?.is_none() {
+            return Ok(());
+        }
+        return scene.del_item(VIEWPOINTS);
+    }
+    scene.set_item(
+        VIEWPOINTS,
+        serde_json::to_string(map).expect("viewpoints serialise"),
+    )
+}
+
+fn names_of(map: &Map<String, Value>) -> String {
+    if map.is_empty() {
+        "none saved".into()
+    } else {
+        map.keys().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Everything a viewpoint restores, read from the scene camera and render
+/// settings. Floats are kept at full precision so a load is exact.
+fn capture(scene: &Obj<'_>) -> Result<Value, OpErr> {
+    let cam = scene.opt("camera")?.ok_or_else(|| {
+        invalid(
+            "the scene has no camera to save; set one first (stage camera=... or set scene camera)",
+        )
+    })?;
+    let render = scene.g("render")?;
+    let view = scene.g("view_settings")?;
+    let matrix: Vec<Vec<f64>> = cam.g("matrix_world")?.extract()?;
+    let mut vp = json!({
+        "camera": cam.string("name")?,
+        "matrix_world": matrix,
+        "resolution_x": render.i("resolution_x")?,
+        "resolution_y": render.i("resolution_y")?,
+        "resolution_percentage": render.i("resolution_percentage")?,
+        "view_settings": {
+            "view_transform": view.string("view_transform")?,
+            "look": view.string("look")?,
+            "exposure": view.f("exposure")?,
+        },
+    });
+    if cam.string("type")? == "CAMERA" {
+        let data = cam.g("data")?;
+        let dof = data.g("dof")?;
+        for key in ["type", "sensor_fit"] {
+            vp[key] = json!(data.string(key)?);
+        }
+        for key in [
+            "lens",
+            "ortho_scale",
+            "sensor_width",
+            "sensor_height",
+            "shift_x",
+            "shift_y",
+            "clip_start",
+            "clip_end",
+        ] {
+            vp[key] = json!(data.f(key)?);
+        }
+        vp["dof"] = json!({
+            "use_dof": dof.b("use_dof")?,
+            "focus_distance": dof.f("focus_distance")?,
+            "aperture_fstop": dof.f("aperture_fstop")?,
+        });
+    }
+    Ok(vp)
+}
+
+/// Puts a captured viewpoint back. Returns what could not be restored.
+fn restore(py: Python<'_>, scene: &Obj<'_>, vp: &Value) -> Result<Vec<String>, OpErr> {
+    let mut skipped = Vec::new();
+    let cam_name = vp["camera"]
+        .as_str()
+        .ok_or_else(|| invalid("the saved viewpoint has no camera"))?;
+    let cam = lookup::object(py, cam_name).map_err(|_| {
+        invalid(format!(
+            "the viewpoint's camera '{cam_name}' no longer exists; save the viewpoint again"
+        ))
+    })?;
+    scene.setattr("camera", &cam)?;
+    let matrix: Vec<Vec<f64>> = serde_json::from_value(vp["matrix_world"].clone())
+        .map_err(|_| invalid("the saved viewpoint has no valid matrix_world"))?;
+    let matrix = py
+        .import("mathutils")?
+        .getattr("Matrix")?
+        .call1((matrix,))?;
+    cam.setattr("matrix_world", matrix)?;
+
+    if cam.string("type")? == "CAMERA" {
+        let data = cam.g("data")?;
+        for key in ["type", "sensor_fit"] {
+            if let Some(v) = vp[key].as_str() {
+                data.setattr(key, v)?;
+            }
+        }
+        for key in [
+            "lens",
+            "ortho_scale",
+            "sensor_width",
+            "sensor_height",
+            "shift_x",
+            "shift_y",
+            "clip_start",
+            "clip_end",
+        ] {
+            if let Some(v) = vp[key].as_f64() {
+                data.setattr(key, v)?;
+            }
+        }
+        let dof = data.g("dof")?;
+        if let Some(v) = vp["dof"]["use_dof"].as_bool() {
+            dof.setattr("use_dof", v)?;
+        }
+        for key in ["focus_distance", "aperture_fstop"] {
+            if let Some(v) = vp["dof"][key].as_f64() {
+                dof.setattr(key, v)?;
+            }
+        }
+    }
+
+    let render = scene.g("render")?;
+    for key in ["resolution_x", "resolution_y", "resolution_percentage"] {
+        if let Some(v) = vp[key].as_i64() {
+            render.setattr(key, v)?;
+        }
+    }
+    let view = scene.g("view_settings")?;
+    // The look depends on the view transform, so set the transform first.
+    for key in ["view_transform", "look"] {
+        if let Some(v) = vp["view_settings"][key].as_str()
+            && view.setattr(key, v).is_err()
+        {
+            skipped.push(format!(
+                "{key} '{v}' (not available in this colour configuration)"
+            ));
+        }
+    }
+    if let Some(v) = vp["view_settings"]["exposure"].as_f64() {
+        view.setattr("exposure", v)?;
+    }
+    update(py);
+    Ok(skipped)
+}
+
+fn summary(name: &str, vp: &Value) -> String {
+    let m = &vp["matrix_world"];
+    let at = |r: usize| m[r][3].as_f64().map(num).unwrap_or_else(|| "?".into());
+    let mut s = format!(
+        "{name}: camera {} at ({}, {}, {})",
+        vp["camera"].as_str().unwrap_or("?"),
+        at(0),
+        at(1),
+        at(2)
+    );
+    if let Some(lens) = vp["lens"].as_f64() {
+        s.push_str(&format!(" {} mm", num(lens)));
+    }
+    s.push_str(&format!(
+        " {}x{} {} exposure {}",
+        vp["resolution_x"],
+        vp["resolution_y"],
+        vp["view_settings"]["view_transform"]
+            .as_str()
+            .unwrap_or("?"),
+        vp["view_settings"]["exposure"]
+            .as_f64()
+            .map(num)
+            .unwrap_or_else(|| "?".into())
+    ));
+    s
+}
+
+/// stage with viewpoint_action: save, load, list or delete.
+fn viewpoints(py: Python<'_>, action: &str, name: Option<&str>) -> OpResult {
+    let scene = bpy(py)?.path("context.scene")?;
+    let mut map = read_viewpoints(&scene)?;
+    let need_name = || {
+        name.map(str::trim)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "viewpoint_action={action} needs viewpoint (a name)"
+                ))
+            })
+    };
+    let text = match action {
+        "list" => {
+            if map.is_empty() {
+                "No saved viewpoints.".to_string()
+            } else {
+                let lines: Vec<String> = map.iter().map(|(n, vp)| summary(n, vp)).collect();
+                format!("{} saved viewpoint(s):\n{}", map.len(), lines.join("\n"))
+            }
+        }
+        "save" => {
+            let name = need_name()?;
+            let vp = capture(&scene)?;
+            let replaced = map.insert(name.to_string(), vp.clone()).is_some();
+            write_viewpoints(&scene, &map)?;
+            format!(
+                "{} viewpoint {}.",
+                if replaced { "Replaced" } else { "Saved" },
+                summary(name, &vp)
+            )
+        }
+        "load" => {
+            let name = need_name()?;
+            let vp = map
+                .get(name)
+                .cloned()
+                .ok_or_else(|| invalid(format!("no viewpoint '{name}' ({})", names_of(&map))))?;
+            let skipped = restore(py, &scene, &vp)?;
+            let mut text = format!("Loaded viewpoint {}.", summary(name, &vp));
+            if !skipped.is_empty() {
+                text.push_str(&format!(" Not restored: {}.", skipped.join("; ")));
+            }
+            let data = json!({"viewpoint": name, "saved": vp, "skipped": skipped});
+            return Ok(Reply {
+                text,
+                data: Some(data),
+                ..Default::default()
+            });
+        }
+        "delete" => {
+            let name = need_name()?;
+            if map.remove(name).is_none() {
+                return Err(invalid(format!(
+                    "no viewpoint '{name}' ({})",
+                    names_of(&map)
+                )));
+            }
+            write_viewpoints(&scene, &map)?;
+            format!("Deleted viewpoint {name}. Left: {}.", names_of(&map))
+        }
+        other => {
+            return Err(invalid(format!(
+                "unknown viewpoint_action '{other}' (save, load, list, delete)"
+            )));
+        }
+    };
+    Ok(Reply {
+        text,
+        data: Some(json!({"viewpoints": Value::Object(map)})),
+        ..Default::default()
+    })
 }

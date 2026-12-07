@@ -411,6 +411,48 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     .map_err(|e| invalid(format!("cannot create {}: {e}", dir.display())))?;
             }
             let copy = a.action == FileAction::SaveCopy;
+            if a.atomic {
+                let checked = atomic_save(py, path)?;
+                if !copy {
+                    // Adopt the path as the working file. Blender writes
+                    // through its own temporary file, so a failure here
+                    // still leaves the verified copy in place.
+                    call_op(
+                        py,
+                        "wm.save_as_mainfile",
+                        &kwargs!(py, "filepath" => path, "copy" => false),
+                    )?;
+                    crate::runtime::set_dirty(false);
+                }
+                let checked = if copy {
+                    checked
+                } else {
+                    inspect_blend(py, path)?
+                };
+                let text = format!(
+                    "{} {path} atomically ({}, {} header, sha256 {}){}.",
+                    if copy { "Saved a copy to" } else { "Saved as" },
+                    human_size(checked.size),
+                    checked.header,
+                    checked.sha256,
+                    if copy {
+                        "; the working file is unchanged"
+                    } else {
+                        ""
+                    }
+                );
+                return Ok(Reply {
+                    text,
+                    data: Some(json!({
+                        "path": path,
+                        "atomic": true,
+                        "size_bytes": checked.size,
+                        "header": checked.header,
+                        "sha256": checked.sha256,
+                    })),
+                    ..Default::default()
+                });
+            }
             call_op(
                 py,
                 "wm.save_as_mainfile",
@@ -425,7 +467,319 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                 format!("Saved as {path}.")
             }))
         }
+        FileAction::Validate => validate(py, a, &current),
     }
+}
+
+/// What a .blend on disk looks like from the outside.
+struct BlendFile {
+    size: u64,
+    /// "BLENDER", or "BLENDER (zstd)" / "BLENDER (gzip)" for compressed files.
+    header: &'static str,
+    sha256: String,
+}
+
+/// Size, header and SHA-256 of a .blend. Fails when the file is missing,
+/// empty or does not start like a .blend.
+fn inspect_blend(py: Python<'_>, path: &str) -> Result<BlendFile, OpErr> {
+    use std::io::Read;
+    let mut f =
+        std::fs::File::open(path).map_err(|e| invalid(format!("cannot read {path}: {e}")))?;
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(invalid(format!("{path} is empty")));
+    }
+    let hasher = py.import("hashlib")?.call_method0("sha256")?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut head = Vec::new();
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| invalid(format!("cannot read {path}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if head.is_empty() {
+            head.extend_from_slice(&buf[..n]);
+        }
+        hasher.call_method1("update", (pyo3::types::PyBytes::new(py, &buf[..n]),))?;
+    }
+    let first = &head[..head.len().min(8)];
+    let header = if head.starts_with(b"BLENDER") {
+        "BLENDER"
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        compressed_magic(py, "zstd", &head, path)?;
+        "BLENDER (zstd)"
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        compressed_magic(py, "gzip", &head, path)?;
+        "BLENDER (gzip)"
+    } else {
+        return Err(invalid(format!(
+            "{path} does not start with a .blend header (first bytes {first:02x?})"
+        )));
+    };
+    Ok(BlendFile {
+        size,
+        header,
+        sha256: hasher.call_method0("hexdigest")?.extract()?,
+    })
+}
+
+/// Checks that a compressed .blend decompresses to the BLENDER magic, using
+/// the decompressors bundled with Blender's Python. Without zstandard the
+/// compressed header alone is accepted.
+fn compressed_magic(py: Python<'_>, kind: &str, head: &[u8], path: &str) -> Result<(), OpErr> {
+    let bytes = pyo3::types::PyBytes::new(py, head);
+    let inflated = match kind {
+        "zstd" => match py.import("zstandard") {
+            Ok(z) => z
+                .call_method0("ZstdDecompressor")?
+                .call_method0("decompressobj")?
+                .call_method1("decompress", (bytes,)),
+            Err(_) => return Ok(()),
+        },
+        _ => py
+            .import("zlib")?
+            .call_method1("decompressobj", (31,))?
+            .call_method1("decompress", (bytes,)),
+    };
+    let ok = inflated
+        .ok()
+        .and_then(|b| b.extract::<Vec<u8>>().ok())
+        .is_some_and(|b| b.starts_with(b"BLENDER"));
+    if !ok {
+        return Err(invalid(format!(
+            "{path} is {kind}-compressed but does not decompress to a .blend header"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a copy of the scene to `<path>.tmp.<pid>.blend`, checks it and
+/// renames it over `path`. Whatever fails, an existing `path` is untouched.
+fn atomic_save(py: Python<'_>, path: &str) -> Result<BlendFile, OpErr> {
+    let tmp = format!("{path}.tmp.{}.blend", std::process::id());
+    let result = (|| {
+        call_op(
+            py,
+            "wm.save_as_mainfile",
+            &kwargs!(py, "filepath" => tmp.as_str(), "copy" => true),
+        )?;
+        let checked = inspect_blend(py, &tmp).map_err(|e| {
+            invalid(format!(
+                "the temporary save failed its check: {}",
+                e.message(py)
+            ))
+        })?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| invalid(format!("cannot move {tmp} over {path}: {e}")))?;
+        Ok(checked)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    // Blender keeps a backup of a file it overwrites; the temporary file never needs one.
+    let _ = std::fs::remove_file(format!("{tmp}1"));
+    result
+}
+
+/// Python run by the cold-reopen Blender once it has loaded the file.
+const COLD_PROBE: &str = r#"
+import bpy, json, os
+s = bpy.context.scene
+missing = [i.name for i in bpy.data.images
+           if i.source == 'FILE' and not i.packed_file and i.filepath
+           and not os.path.exists(bpy.path.abspath(i.filepath))]
+print("BMCP_VALIDATE " + json.dumps({
+    "objects": len(bpy.data.objects),
+    "scene_objects": len(s.objects),
+    "scenes": len(bpy.data.scenes),
+    "scene": s.name,
+    "active_camera": s.camera.name if s.camera else None,
+    "engine": s.render.engine,
+    "missing_images": len(missing),
+    "missing_image_names": missing[:20],
+    "file_version": ".".join(str(v) for v in bpy.data.version),
+    "blender_version": bpy.app.version_string,
+}))
+"#;
+
+/// Longest a cold reopen may take before it counts as a failure.
+const COLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Opens `path` in a separate, factory-default background Blender with
+/// scripts in the file disabled and returns what COLD_PROBE reported.
+fn cold_reopen(py: Python<'_>, path: &str) -> Result<Value, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    let binary: String = bpy(py)
+        .and_then(|b| b.path("app.binary_path")?.extract())
+        .map_err(|e| format!("cannot find the Blender binary: {e}"))?;
+    if binary.is_empty() {
+        return Err("this Blender does not report its binary path".into());
+    }
+    let mut child = Command::new(&binary)
+        .args(["--background", "--factory-startup", "--disable-autoexec"])
+        .arg(path)
+        .args(["--python-exit-code", "1", "--python-expr", COLD_PROBE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {binary}: {e}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            if let Some(mut p) = pipe {
+                let mut bytes = Vec::new();
+                let _ = p.read_to_end(&mut bytes);
+                out = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            out
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = py.detach(|| {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => break Err(format!("waiting for Blender failed: {e}")),
+            }
+            if crate::runtime::cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("cancelled".to_string());
+            }
+            if started.elapsed() > COLD_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "Blender did not finish opening the file within {} s",
+                    COLD_TIMEOUT.as_secs()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    let status = status?;
+    let tail = |text: &str| {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        lines[lines.len().saturating_sub(8)..].join(
+            "
+",
+        )
+    };
+    let report = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("BMCP_VALIDATE "))
+        .and_then(|j| serde_json::from_str::<Value>(j).ok());
+    match report {
+        Some(mut report) if status.success() => {
+            report["seconds"] = json!((started.elapsed().as_secs_f64() * 100.0).round() / 100.0);
+            Ok(report)
+        }
+        _ => Err(format!(
+            "Blender exited with {status} while opening the file:
+{}",
+            tail(&format!(
+                "{stdout}
+{stderr}"
+            ))
+        )),
+    }
+}
+
+/// file action=validate: header, size and hash, and optionally a cold reopen.
+fn validate(py: Python<'_>, a: &FileArgs, current: &str) -> OpResult {
+    let path = match &a.path {
+        Some(_) => require_blend(&a.path)?.to_string(),
+        None if current.is_empty() => {
+            return Err(invalid(
+                "the current file has never been saved; give the path of a .blend to validate",
+            ));
+        }
+        None => current.to_string(),
+    };
+    if !Path::new(&path).is_file() {
+        return Err(invalid(format!("file not found: {path}")));
+    }
+    let mut data = json!({"path": path, "valid": false});
+    let mut lines = Vec::new();
+    let checked = match inspect_blend(py, &path) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.message(py);
+            data["error"] = json!(msg);
+            return Ok(Reply {
+                text: format!("INVALID {path}: {msg}"),
+                data: Some(data),
+                ..Default::default()
+            });
+        }
+    };
+    data["size_bytes"] = json!(checked.size);
+    data["header"] = json!(checked.header);
+    data["sha256"] = json!(checked.sha256);
+    lines.push(format!(
+        "{} ({}), {} header, sha256 {}",
+        path,
+        human_size(checked.size),
+        checked.header,
+        checked.sha256
+    ));
+    let mut valid = true;
+    if a.cold_reopen {
+        match cold_reopen(py, &path) {
+            Ok(report) => {
+                lines.push(format!(
+                    "cold reopen ok in {} s: {} objects ({} in scene \"{}\"), camera {}, engine {}, {} missing image(s), saved by {}",
+                    report["seconds"],
+                    report["objects"],
+                    report["scene_objects"],
+                    report["scene"].as_str().unwrap_or("?"),
+                    report["active_camera"].as_str().unwrap_or("none"),
+                    report["engine"].as_str().unwrap_or("?"),
+                    report["missing_images"],
+                    report["file_version"].as_str().unwrap_or("?"),
+                ));
+                data["cold_reopen"] = report;
+            }
+            Err(e) => {
+                valid = false;
+                lines.push(format!("cold reopen FAILED: {e}"));
+                data["cold_reopen"] = json!({"ok": false, "error": e});
+            }
+        }
+    }
+    data["valid"] = json!(valid);
+    Ok(Reply {
+        text: format!(
+            "{}: {}",
+            if valid { "VALID" } else { "INVALID" },
+            lines.join(
+                "
+"
+            )
+        ),
+        data: Some(data),
+        ..Default::default()
+    })
 }
 
 pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
