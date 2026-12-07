@@ -646,3 +646,212 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn measure_batch_rays_section_placement_and_object_drape() {
+    let close = |a: &Value, b: f64, tol: f64| {
+        let v = a.as_f64().unwrap_or_else(|| panic!("not a number: {a}"));
+        assert!((v - b).abs() <= tol, "{v} is not {b} (within {tol})");
+    };
+    let slope = 10f64.to_radians().tan();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok("object", json!({"action": "delete", "objects": ["Cube"]}));
+
+    // A 20 m ground rising 10 degrees towards +Y, a floating box, a tilted
+    // box standing over a road strip, and a flat patch to lay on the ground.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "plane", "name": "E2E_Ground", "rotation": [10, 0, 0], "options": {"size": 20}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Float", "location": [2, 0, 3], "options": {"size": 1}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Tilt", "location": [-3, 0, 1], "rotation": [15, 0, 0], "options": {"size": 1}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "plane", "name": "E2E_Road", "location": [-3, 0, 0.02], "rotation": [10, 0, 0], "options": {"size": 3}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "plane", "name": "E2E_Patch", "location": [0, 4, 5], "options": {"size": 2}}),
+    );
+
+    // The audit finds the floating box, the tilt and the road underneath.
+    let audit = mcp.ok(
+        "measure",
+        json!({"action": "placement", "objects": ["E2E_Float", "E2E_Tilt"], "ground": ["E2E_Ground"], "exclude": ["E2E_Road"]}),
+    );
+    assert!(
+        audit.text.contains("E2E_Float: floating") && audit.text.contains("tilted 15 deg"),
+        "{}",
+        audit.text
+    );
+    assert!(
+        audit.text.contains("stands over E2E_Road"),
+        "{}",
+        audit.text
+    );
+    let items = audit.data["items"].as_array().expect("placement items");
+    assert_eq!(audit.data["checked"], 2, "{}", audit.data);
+    assert!(
+        audit.data["issues"].as_u64().unwrap() >= 3,
+        "{}",
+        audit.data
+    );
+    let float = &items[0];
+    assert_eq!(float["name"], "E2E_Float");
+    assert_eq!(float["ground"], "E2E_Ground");
+    // Bottom at z=2.5; the ground is highest under the box's +Y edge.
+    close(&float["gap"], 2.5 - 0.5 * slope, 1e-3);
+    close(&float["tilt_deg"], 0.0, 1e-6);
+    close(&items[1]["tilt_deg"], 15.0, 1e-3);
+    assert_eq!(items[1]["exclude"][0]["object"], "E2E_Road");
+
+    // Draping lands the box on the slope.
+    let draped = mcp.ok(
+        "object",
+        json!({"action": "drape", "objects": ["E2E_Float"], "mode": "rigid_contact", "surface": ["E2E_Ground"]}),
+    );
+    assert!(
+        draped.text.contains("E2E_Float: lowered"),
+        "{}",
+        draped.text
+    );
+    close(&draped.data["items"][0]["dz"], -(2.5 - 0.5 * slope), 1e-3);
+    let landed = draped.data["items"][0]["location"].clone();
+    let again = mcp.ok(
+        "measure",
+        json!({"action": "placement", "objects": ["E2E_Float"], "ground": ["E2E_Ground"]}),
+    );
+    assert!(again.text.contains("OK"), "{}", again.text);
+    assert_eq!(again.data["issues"], 0, "{}", again.data);
+    close(&again.data["items"][0]["gap"], 0.0, 1e-4);
+
+    // Rigid draping can follow the surface normal; vertex draping bends a
+    // flat patch onto the slope.
+    let aligned = mcp.ok(
+        "object",
+        json!({"action": "drape", "objects": ["E2E_Tilt"], "surface": ["E2E_Ground"], "align_normal": true}),
+    );
+    close(&aligned.data["items"][0]["tilt_deg"], 10.0, 1e-3);
+    close(&aligned.data["items"][0]["location"][2], 0.0, 1e-4);
+    let projected = mcp.ok(
+        "object",
+        json!({"action": "drape", "objects": ["E2E_Patch"], "mode": "vertex_project", "offset": 0.005, "surface": ["E2E_Ground"]}),
+    );
+    assert_eq!(
+        projected.data["items"][0]["vertices"], 4,
+        "{}",
+        projected.data
+    );
+    let patch = mcp.ok(
+        "measure",
+        json!({"action": "placement", "objects": ["E2E_Patch"], "ground": ["E2E_Ground"]}),
+    );
+    close(&patch.data["items"][0]["gap"], 0.005, 1e-4);
+    assert_eq!(patch.data["issues"], 0, "{}", patch.text);
+
+    // Batch rays: the scene, then only the ground (through the box).
+    let rays = mcp.ok(
+        "measure",
+        json!({"action": "raycast", "rays": [
+            {"origin": [0, 0, 10]},
+            {"origin": [-6, -4, 10]},
+            {"origin": [50, 50, 10]},
+            {"origin": [0, -20, 0], "direction": [0, 1, 0], "max_distance": 5}
+        ]}),
+    );
+    assert!(
+        rays.text.contains("4 ray(s): 2 hit, 2 missed."),
+        "{}",
+        rays.text
+    );
+    let results = rays.data["results"].as_array().expect("ray results");
+    assert_eq!(results[0]["object"], "E2E_Ground");
+    close(&results[0]["point"][2], 0.0, 1e-4);
+    close(&results[0]["distance"], 10.0, 1e-4);
+    close(&results[0]["normal"][2], 10f64.to_radians().cos(), 1e-4);
+    close(&results[1]["point"][2], -4.0 * slope, 1e-4);
+    assert_eq!(results[2]["hit"], false);
+    assert_eq!(results[3]["hit"], false);
+    let through = mcp.ok(
+        "measure",
+        json!({"action": "raycast", "objects": ["E2E_Ground"], "rays": [{"origin": [2, 0, 10]}]}),
+    );
+    assert_eq!(through.data["results"][0]["object"], "E2E_Ground");
+    close(&through.data["results"][0]["point"][2], 0.0, 1e-4);
+    let single = mcp.ok(
+        "measure",
+        json!({"action": "raycast", "origin": [2, 0, 10]}),
+    );
+    assert!(single.text.starts_with("Hit E2E_Float"), "{}", single.text);
+    assert_eq!(single.data["hits"], 1);
+
+    // A height grid over the ground.
+    let grid = mcp.ok(
+        "measure",
+        json!({"action": "surface_sample", "objects": ["E2E_Ground"], "spacing": 1}),
+    );
+    assert_eq!(grid.data["grid"], json!([20, 19]), "{}", grid.text);
+    assert_eq!(grid.data["hits"], 380, "{}", grid.text);
+    assert_eq!(grid.data["misses"], 0, "{}", grid.text);
+    close(&grid.data["z"]["mean"], 0.0, 1e-4);
+    close(&grid.data["z"]["max"], 9.0 * slope, 1e-4);
+    close(&grid.data["z"]["min"], -9.0 * slope, 1e-4);
+    close(&grid.data["max_slope_deg"], 10.0, 1e-3);
+    assert_eq!(grid.data["points"].as_array().unwrap().len(), 380);
+    let capped = mcp.ok(
+        "measure",
+        json!({"action": "surface_sample", "bounds": [[-10, -10, -3], [10, 10, 3]], "spacing": 0.01}),
+    );
+    assert!(
+        capped.data["samples"].as_u64().unwrap() <= 2500,
+        "{}",
+        capped.text
+    );
+    assert!(capped.text.contains("widened"), "{}", capped.text);
+
+    // Sections: the ground and the landed box cut across X, then the box
+    // alone cut level through its middle.
+    let cut = mcp.ok(
+        "measure",
+        json!({"action": "section", "objects": ["E2E_Ground", "E2E_Float"], "origin": [2, 0, 0], "direction": [1, 0, 0]}),
+    );
+    assert_eq!(cut.data["intersected"], 2, "{}", cut.text);
+    assert_eq!(cut.data["segments"], 5, "{}", cut.text);
+    close(&cut.data["perimeter"], 24.0, 1e-4);
+    let level = mcp.ok(
+        "measure",
+        json!({"action": "section", "objects": ["E2E_Float"], "origin": landed, "direction": [0, 0, 1]}),
+    );
+    assert_eq!(level.data["segments"], 4, "{}", level.text);
+    assert_eq!(level.data["objects"][0]["closed"], true, "{}", level.text);
+    close(&level.data["perimeter"], 4.0, 1e-4);
+    close(&level.data["plane_max"][0], 0.5, 1e-4);
+    let miss = mcp.ok(
+        "measure",
+        json!({"action": "section", "objects": ["E2E_Float"], "origin": [0, 0, 50]}),
+    );
+    assert_eq!(miss.data["segments"], 0, "{}", miss.text);
+
+    // Old calls still behave as before.
+    let bad = mcp.call("measure", json!({"action": "raycast"}));
+    assert!(bad.error && bad.text.contains("origin"), "{}", bad.text);
+    let no_ground = mcp.call(
+        "measure",
+        json!({"action": "placement", "objects": ["E2E_Float"]}),
+    );
+    assert!(
+        no_ground.error && no_ground.text.contains("ground"),
+        "{}",
+        no_ground.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+}

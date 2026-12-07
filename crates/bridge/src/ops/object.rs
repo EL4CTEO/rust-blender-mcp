@@ -4,11 +4,12 @@
 use crate::error::{OpErr, OpResult, invalid};
 use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::look::bounds;
+use crate::ops::measure::{Surfaces, clearance, depsgraph, j3, r6, tilt_deg, unit, world_points};
 use crate::ops::util::{
     assign_material, ensure_collection, matrix, move_to_collection, object_mode, rad,
     remove_orphans, select_only, set_parent, update,
 };
-use crate::px::{Obj, Px, bpy, num};
+use crate::px::{Obj, Px, bpy, foreach_get_f32, foreach_set_f32, num};
 use crate::rna::{assign, floats};
 use crate::{kwargs, lookup};
 use bmcp_proto::{ObjectAction, ObjectArgs, Reply};
@@ -453,6 +454,224 @@ fn drop_down(py: Python<'_>, objs: &[Obj<'_>]) -> OpResult {
     Ok(Reply::text(lines.join("\n")))
 }
 
+fn apply(m: &[Vec<f64>], p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
+}
+
+/// Moves an object vertically in world space.
+fn lift(py: Python<'_>, o: &Obj<'_>, dz: f64) -> PyResult<()> {
+    let mut m = matrix(o)?;
+    m[2][3] += dz;
+    let matrix_type = py.import("mathutils")?.getattr("Matrix")?;
+    o.setattr("matrix_world", matrix_type.call1((m,))?)
+}
+
+/// Turns an object about its origin so its local +Z follows normal.
+fn align_to(py: Python<'_>, o: &Obj<'_>, normal: [f64; 3]) -> Result<(), OpErr> {
+    let up = if normal[2] < 0.0 {
+        normal.map(|c| -c)
+    } else {
+        normal
+    };
+    let n = unit(up, "the surface normal")?;
+    let mu = py.import("mathutils")?;
+    let vector = mu.getattr("Vector")?;
+    let locals = pyo3::types::PyDict::new(py);
+    locals.set_item("Matrix", mu.getattr("Matrix")?)?;
+    locals.set_item("Vector", &vector)?;
+    locals.set_item("M", o.g("matrix_world")?)?;
+    locals.set_item("n", vector.call1((n.to_vec(),))?)?;
+    let m = py.eval(
+        c"Matrix.Translation(M.translation) @ (M.to_3x3() @ Vector((0, 0, 1))).rotation_difference(n).to_matrix().to_4x4() @ Matrix.Translation(-M.translation) @ M",
+        Some(&locals),
+        None,
+    )?;
+    o.setattr("matrix_world", m)?;
+    update(py);
+    Ok(())
+}
+
+/// Every vertex follows the surface straight down, keeping its height above
+/// the object's lowest vertex. Returns (moved, without surface below).
+fn project_vertices(
+    o: &Obj<'_>,
+    surf: &Surfaces<'_>,
+    offset: f64,
+) -> Result<(usize, usize), OpErr> {
+    let name = o.string("name")?;
+    if o.string("type")? != "MESH" {
+        return Err(invalid(format!(
+            "'{name}' is a {}: vertex_project needs a mesh (object action=convert turns it into one)",
+            o.string("type")?.to_lowercase()
+        )));
+    }
+    let mut data = o.g("data")?;
+    if data.opt("shape_keys")?.is_some() {
+        return Err(invalid(format!(
+            "'{name}' has shape keys: vertex_project would only move the basis; use a rigid mode"
+        )));
+    }
+    if data.i("users")? > 1 {
+        data = data.call_method0("copy")?;
+        o.setattr("data", &data)?;
+    }
+    let verts = data.g("vertices")?;
+    let n = verts.len()?;
+    let co = foreach_get_f32(&verts, "co", n * 3)?;
+    let m = matrix(o)?;
+    let inv: Vec<Vec<f64>> = o
+        .g("matrix_world")?
+        .call_method0("inverted")
+        .map_err(|_| invalid(format!("'{name}' has a zero scale and cannot be projected")))?
+        .extract()?;
+    let world: Vec<[f64; 3]> = co
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| apply(&m, c.map(f64::from)))
+        .collect();
+    let bottom = world.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
+    let mut out = co.clone();
+    let (mut moved, mut missing) = (0, 0);
+    for (i, p) in world.iter().enumerate() {
+        let Some(h) = surf.below(p[0], p[1])? else {
+            missing += 1;
+            continue;
+        };
+        let local = apply(&inv, [p[0], p[1], h.point[2] + offset + (p[2] - bottom)]);
+        for k in 0..3 {
+            out[i * 3 + k] = local[k] as f32;
+        }
+        moved += 1;
+    }
+    foreach_set_f32(&verts, "co", &out)?;
+    data.call_method0("update")?;
+    Ok((moved, missing))
+}
+
+fn drape(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
+    if a.surface.is_empty() {
+        return Err(invalid(
+            "drape needs surface: the objects to rest on, such as [\"Ground\"]",
+        ));
+    }
+    let mode = a
+        .mode
+        .as_deref()
+        .unwrap_or("rigid_origin")
+        .trim()
+        .to_lowercase();
+    if !matches!(
+        mode.as_str(),
+        "rigid_origin" | "rigid_contact" | "vertex_project"
+    ) {
+        return Err(invalid(format!(
+            "unknown mode '{mode}' (rigid_origin, rigid_contact, vertex_project)"
+        )));
+    }
+    let offset = a.offset.unwrap_or(0.0);
+    object_mode(py)?;
+    update(py);
+    let moving: Vec<String> = objs
+        .iter()
+        .map(|o| o.string("name"))
+        .collect::<PyResult<_>>()?;
+    let mut surface_objs = Vec::new();
+    for s in lookup::objects(py, &a.surface)? {
+        if !moving.contains(&s.string("name")?) {
+            surface_objs.push(s);
+        }
+    }
+    if surface_objs.is_empty() {
+        return Err(invalid(
+            "surface names only the objects being draped: give something else to rest on",
+        ));
+    }
+    let dg = depsgraph(py)?;
+    let surf = Surfaces::build(py, &surface_objs, &dg)?;
+    if surf.trees.is_empty() {
+        return Err(invalid(format!(
+            "none of the surface objects ({}) has faces to rest on",
+            surf.skipped.join(", ")
+        )));
+    }
+    let mut lines = Vec::new();
+    let mut items = Vec::new();
+    for o in objs {
+        let name = o.string("name")?;
+        let mut item = json!({"name": name, "moved": false});
+        if mode == "vertex_project" {
+            let (moved, missing) = project_vertices(o, &surf, offset)?;
+            let mut line = format!("{name}: {moved} vertices projected onto the surface");
+            if missing > 0 {
+                line.push_str(&format!(", {missing} with nothing below left in place"));
+            }
+            lines.push(line);
+            item["moved"] = json!(moved > 0);
+            item["vertices"] = json!(moved);
+            item["unprojected"] = json!(missing);
+            items.push(item);
+            continue;
+        }
+        let (anchor, center) = match bounds(py, std::slice::from_ref(o))? {
+            Some(b) => (crate::ops::util::translation(o)?, b.center()),
+            None => {
+                let t = crate::ops::util::translation(o)?;
+                (t, t)
+            }
+        };
+        let probe = if mode == "rigid_origin" {
+            anchor
+        } else {
+            center
+        };
+        let under = surf.below(probe[0], probe[1])?;
+        if let Some(h) = under.as_ref().filter(|_| a.align_normal) {
+            align_to(py, o, h.normal)?;
+        }
+        let landed = if mode == "rigid_origin" {
+            under.map(|h| (h.point[2] + offset - anchor[2], h.object))
+        } else {
+            let pts = world_points(py, o, &depsgraph(py)?, None)?;
+            clearance(&surf, &pts)?
+                .0
+                .map(|(gap, on)| (offset - gap, on))
+        };
+        let Some((dz, onto)) = landed else {
+            lines.push(format!("{name}: nothing of the surface below, left alone"));
+            items.push(item);
+            continue;
+        };
+        lift(py, o, dz)?;
+        update(py);
+        let mut line = format!(
+            "{name}: {} {} onto {}",
+            if dz >= 0.0 { "raised" } else { "lowered" },
+            num(dz.abs()),
+            onto
+        );
+        if a.align_normal {
+            line.push_str(&format!(
+                ", tilted {} deg to the surface",
+                num(tilt_deg(o)?)
+            ));
+        }
+        lines.push(line);
+        item["moved"] = json!(true);
+        item["dz"] = r6(dz);
+        item["surface"] = json!(onto);
+        item["location"] = j3(&crate::ops::util::translation(o)?);
+        item["tilt_deg"] = r6(tilt_deg(o)?);
+        items.push(item);
+    }
+    update(py);
+    Ok(Reply {
+        text: format!("Draped ({mode}):\n{}", lines.join("\n")),
+        data: Some(json!({"mode": mode, "offset": r6(offset), "items": items})),
+        ..Default::default()
+    })
+}
+
 pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     if a.action == ObjectAction::Create {
         return create(py, a);
@@ -601,5 +820,6 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             Ok(Reply::text(format!("Converted {}.", names(&objs))))
         }
         ObjectAction::Drop => drop_down(py, &objs),
+        ObjectAction::Drape => drape(py, a, &objs),
     }
 }

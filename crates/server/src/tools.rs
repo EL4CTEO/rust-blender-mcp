@@ -117,7 +117,9 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    result.structured_content = reply.data;
+    result
 }
 
 impl BlenderServer {
@@ -477,7 +479,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text and curves; transform; duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text and curves; transform; duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex). Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -562,7 +564,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, a ray cast, and which objects intersect. Use it to place things precisely and to find floating or interpenetrating parts.",
+        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (one or a batch), and which objects intersect; a height grid sampled over a surface, a plane section through meshes, and a placement audit (ground gap, tilt, no-go overlap). Use it to place things precisely and to find floating or interpenetrating parts. Results also come back as structured data.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -849,5 +851,26 @@ impl ServerHandler for BlenderServer {
             }
         };
         Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_data_becomes_structured_content() {
+        let result = reply_to_result(Reply {
+            text: "1 ray(s): 1 hit, 0 missed.".into(),
+            data: Some(json!({"hits": 1})),
+            ..Default::default()
+        });
+        assert_eq!(result.structured_content, Some(json!({"hits": 1})));
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            reply_to_result(Reply::text("plain"))
+                .structured_content
+                .is_none()
+        );
     }
 }

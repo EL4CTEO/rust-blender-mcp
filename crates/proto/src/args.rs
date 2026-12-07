@@ -567,6 +567,9 @@ pub enum ObjectAction {
     Convert,
     /// Lower objects until they rest on what is below them (or on Z=0).
     Drop,
+    /// Set objects onto the surface objects below them (mode: rigid_origin,
+    /// rigid_contact or vertex_project).
+    Drape,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -614,6 +617,22 @@ pub struct ObjectArgs {
     pub origin: Option<Value>,
     #[serde(default)]
     pub visible: Option<bool>,
+    /// For drape: the objects to rest on (names or globs).
+    #[serde(default)]
+    pub surface: Vec<String>,
+    /// For drape: rigid_origin (default, the origin goes onto the surface),
+    /// rigid_contact (the lowest point touches the surface), or
+    /// vertex_project (every vertex follows the surface along -Z, keeping
+    /// its height above the object's bottom).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// For drape: extra height above the surface in metres.
+    #[serde(default)]
+    pub offset: Option<f64>,
+    /// For drape with a rigid mode: tilt the object to the surface normal
+    /// instead of keeping its orientation.
+    #[serde(default)]
+    pub align_normal: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -977,6 +996,30 @@ pub enum MeasureAction {
     Raycast,
     /// Pairs of mesh objects whose surfaces intersect.
     Overlaps,
+    /// A regular grid of rays over the bounds of objects (or bounds) along
+    /// direction: hit count, height range and the sampled points.
+    #[serde(rename = "surface_sample", alias = "surfacesample")]
+    SurfaceSample,
+    /// Cut meshes with the plane through origin whose normal is direction:
+    /// segments, perimeter and the extent of the cut.
+    Section,
+    /// Audit how objects sit on ground: gap to the surface below, tilt from
+    /// upright, overlap with exclude objects.
+    Placement,
+}
+
+/// One ray of a batch raycast.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RaySpec {
+    /// World-space start of the ray.
+    pub origin: [f64; 3],
+    /// Default: the direction argument, or straight down.
+    #[serde(default)]
+    pub direction: Option<[f64; 3]>,
+    /// Default: the max_distance argument, or unlimited.
+    #[serde(default)]
+    pub max_distance: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -990,7 +1033,35 @@ pub struct MeasureArgs {
     /// For raycast, world space.
     #[serde(default)]
     pub origin: Option<[f64; 3]>,
-    /// For raycast. Default straight down.
+    /// For raycast and surface_sample: the ray direction, default straight
+    /// down. For section: the normal of the cutting plane, default +Z.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
+    /// For raycast: many rays cast in one call, each reported. With objects
+    /// given, raycast and surface_sample only hit those objects.
+    #[serde(default)]
+    pub rays: Vec<RaySpec>,
+    /// For raycast and surface_sample: the longest ray, in metres.
+    #[serde(default)]
+    pub max_distance: Option<f64>,
+    /// For surface_sample: the box [[min x, y, z], [max x, y, z]] to sample
+    /// instead of the bounds of objects.
+    #[serde(default)]
+    pub bounds: Option<[[f64; 3]; 2]>,
+    /// For surface_sample: grid step in metres (default: about 20 samples
+    /// across; widened so the grid stays within 2500 samples).
+    #[serde(default)]
+    pub spacing: Option<f64>,
+    /// For placement: the surfaces objects should stand on.
+    #[serde(default)]
+    pub ground: Vec<String>,
+    /// For placement: objects nothing should stand on or cross (roads, walls).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// For placement: largest tilt from upright in degrees (default 1).
+    #[serde(default)]
+    pub max_tilt_deg: Option<f64>,
+    /// For placement: largest ground gap or sink in metres (default 0.01).
+    #[serde(default)]
+    pub tolerance: Option<f64>,
 }

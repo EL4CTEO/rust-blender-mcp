@@ -304,6 +304,65 @@ pub fn layer_depths(nodes: usize, links: &[(usize, usize)]) -> Vec<usize> {
     depth
 }
 
+/// Two unit vectors spanning the plane perpendicular to n (n need not be
+/// unit length). The first is horizontal whenever n is not vertical.
+pub fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let l = len(n).max(1e-300);
+    let n = [n[0] / l, n[1] / l, n[2] / l];
+    let helper = if n[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let mut u = cross(helper, n);
+    if n[2].abs() >= 0.9 {
+        // Keep u along +X and v along +Y for horizontal planes.
+        u = cross(n, cross(helper, n));
+    }
+    let lu = len(u);
+    let u = [u[0] / lu, u[1] / lu, u[2] / lu];
+    let v = cross(n, u);
+    (u, v)
+}
+
+/// Line segments where a plane cuts polygons. co holds xyz per vertex,
+/// faces lists vertex indices per polygon. A vertex lying on the plane counts
+/// as being on its positive side, so faces lying in the plane give nothing.
+pub fn plane_section(
+    co: &[f64],
+    faces: &[Vec<usize>],
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> Vec<([f64; 3], [f64; 3])> {
+    let p = |i: usize| [co[i * 3], co[i * 3 + 1], co[i * 3 + 2]];
+    let side: Vec<f64> = (0..co.len() / 3)
+        .map(|i| dot(sub(p(i), origin), normal))
+        .collect();
+    let mut out = Vec::new();
+    let mut hits: Vec<[f64; 3]> = Vec::new();
+    for f in faces {
+        hits.clear();
+        for k in 0..f.len() {
+            let (a, b) = (f[k], f[(k + 1) % f.len()]);
+            let (sa, sb) = (side[a], side[b]);
+            if (sa >= 0.0) == (sb >= 0.0) {
+                continue;
+            }
+            let t = sa / (sa - sb);
+            let (pa, pb) = (p(a), p(b));
+            hits.push([
+                pa[0] + (pb[0] - pa[0]) * t,
+                pa[1] + (pb[1] - pa[1]) * t,
+                pa[2] + (pb[2] - pa[2]) * t,
+            ]);
+        }
+        for [a, b] in hits.as_chunks::<2>().0 {
+            out.push((*a, *b));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +534,39 @@ mod tests {
         assert_eq!(layer_depths(4, &[(0, 1), (1, 3), (2, 3)]), vec![2, 1, 1, 0]);
         // A cycle must not loop forever.
         assert!(layer_depths(2, &[(0, 1), (1, 0)]).iter().all(|d| *d < 2));
+    }
+
+    #[test]
+    fn section_of_a_cube_is_a_square() {
+        let m = cube();
+        let co: Vec<f64> = m.co.iter().map(|c| *c as f64).collect();
+        let faces: Vec<Vec<usize>> = (0..m.faces())
+            .map(|f| m.face(f).map(|c| m.loop_verts[c] as usize).collect())
+            .collect();
+        let segs = plane_section(&co, &faces, [0.0, 0.0, 0.25], [0.0, 0.0, 1.0]);
+        assert_eq!(segs.len(), 4);
+        let perimeter: f64 = segs.iter().map(|(a, b)| len(sub(*b, *a))).sum();
+        assert!((perimeter - 4.0).abs() < 1e-9);
+        assert!(segs.iter().all(|(a, b)| a[2] == 0.25 && b[2] == 0.25));
+        // A plane that misses the cube cuts nothing; a diagonal one cuts six faces.
+        assert!(plane_section(&co, &faces, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0]).is_empty());
+        let diag = plane_section(&co, &faces, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]);
+        assert_eq!(diag.len(), 6);
+    }
+
+    #[test]
+    fn plane_basis_is_orthonormal() {
+        for n in [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -2.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0],
+        ] {
+            let (u, v) = plane_basis(n);
+            assert!((len(u) - 1.0).abs() < 1e-9 && (len(v) - 1.0).abs() < 1e-9);
+            assert!(dot(u, v).abs() < 1e-9 && dot(u, n).abs() < 1e-9 && dot(v, n).abs() < 1e-9);
+        }
+        let (u, v) = plane_basis([0.0, 0.0, 1.0]);
+        assert!((u[0] - 1.0).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9);
     }
 }
