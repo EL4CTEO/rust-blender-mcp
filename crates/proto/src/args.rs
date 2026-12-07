@@ -467,7 +467,27 @@ pub struct ExportArgs {
     pub selected: bool,
     #[serde(default)]
     pub preset: Option<ExportPreset>,
-    /// Extra keyword arguments for the export operator, overriding the preset.
+    /// Write triangles instead of quads and n-gons (FBX, OBJ, PLY, USD,
+    /// Alembic). glTF and STL always store triangles.
+    #[serde(default)]
+    pub triangulate: Option<bool>,
+    /// Scale applied to the written file (FBX, OBJ, STL, PLY, Alembic),
+    /// e.g. 100 for centimetres. Overrides the preset's scale.
+    #[serde(default)]
+    pub unit_scale: Option<f64>,
+    /// Forward axis of the file: X, Y, Z, -X, -Y or -Z (FBX, OBJ, STL, PLY, USD).
+    #[serde(default)]
+    pub axis_forward: Option<String>,
+    /// Up axis of the file: X, Y, Z, -X, -Y or -Z (glTF accepts Y or Z).
+    #[serde(default)]
+    pub axis_up: Option<String>,
+    /// Import the written file into a scratch collection, compare its mesh
+    /// objects, triangles and materials with what was exported, then remove
+    /// everything it brought in. The scene is left as it was.
+    #[serde(default)]
+    pub verify_reimport: bool,
+    /// Extra keyword arguments for the export operator, overriding the preset
+    /// and the typed fields above.
     #[serde(default)]
     pub options: Map<String, Value>,
 }
@@ -756,6 +776,48 @@ pub enum MeshEditOp {
     /// Mirror one half onto the other: mode "+X to -X" style direction
     /// (POSITIVE_X, NEGATIVE_X, POSITIVE_Y, ...), default POSITIVE_X.
     Symmetrize,
+    /// Extrude the selected faces as one region by `distance` along their
+    /// normal, or by `delta` (object space); `individual` extrudes each face
+    /// along its own normal.
+    Extrude,
+    /// Inset the selected faces by `distance`, raised by `depth`;
+    /// `individual` insets each face on its own.
+    Inset,
+    /// Bevel the selected edges (or vertices with select.domain "vert") by
+    /// `distance`, with `segments` and `profile` (0-1, 0.5 = round).
+    Bevel,
+    /// Assign `material` to the selected faces, adding a slot when the object
+    /// has none for it.
+    SetFaceMaterial,
+    /// Mark the selected edges sharp (mode "clear" makes them smooth again).
+    /// With `angle`, only edges between faces sharper than that many degrees.
+    SetSharp,
+}
+
+/// Which part of a mesh an operation acts on. Criteria combine: an element
+/// must match all of the ones given. Faces chosen this way also select their
+/// edges and vertices; vertices select the edges and faces they close.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MeshSelect {
+    /// face, edge or vert. Default: face for extrude, inset and
+    /// set_face_material, edge for bevel and set_sharp, else face.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Element indices in that domain.
+    #[serde(default)]
+    pub indices: Vec<usize>,
+    /// Faces with this material (name or slot number); edges and vertices
+    /// that touch such a face.
+    #[serde(default)]
+    pub material: Option<String>,
+    /// Box [[min x, y, z], [max x, y, z]] that must contain the element's
+    /// centre, in world space unless space is "local".
+    #[serde(default)]
+    pub bounds: Option<[[f64; 3]; 2]>,
+    /// world (default) or local: the space of bounds.
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -785,6 +847,38 @@ pub struct MeshEditArgs {
     pub keep_other: bool,
     #[serde(default)]
     pub mode: Option<String>,
+    /// Act only on part of each mesh. Default: the whole mesh.
+    #[serde(default)]
+    pub select: Option<MeshSelect>,
+    /// For extrude: offset in object space instead of along the normal.
+    #[serde(default)]
+    pub delta: Option<[f64; 3]>,
+    /// For inset: how far the inset faces are raised (negative lowers them).
+    #[serde(default)]
+    pub depth: Option<f64>,
+    /// For extrude and inset: treat each face on its own.
+    #[serde(default)]
+    pub individual: bool,
+    /// For bevel: number of segments (default 1).
+    #[serde(default)]
+    pub segments: Option<u32>,
+    /// For bevel: profile shape, 0-1 (default 0.5, round).
+    #[serde(default)]
+    pub profile: Option<f64>,
+    /// For set_face_material: material name.
+    #[serde(default)]
+    pub material: Option<String>,
+    /// For triangulate, dissolve, quads and shade_auto: keep the mesh's
+    /// custom split normals as they were.
+    #[serde(default)]
+    pub preserve_normals: bool,
+    /// For boolean: add the modifier without applying it (the cutter is kept,
+    /// shown as wire and hidden from renders).
+    #[serde(default)]
+    pub keep_modifier: bool,
+    /// For boolean: EXACT (default), FAST or MANIFOLD.
+    #[serde(default)]
+    pub solver: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! Files: export with engine presets, import, open/save, undo.
 
-use super::util::select_only;
+use super::util::{select_only, update};
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
@@ -8,6 +8,7 @@ use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Rep
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value, json};
+use std::ffi::CStr;
 use std::path::Path;
 
 struct Exporter {
@@ -174,6 +175,250 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// An axis name as (negative, letter): accepts X, -Z, +Y, NEGATIVE_Z...
+fn axis(value: &str) -> Result<(bool, &'static str), OpErr> {
+    let up = value.trim().to_uppercase().replace([' ', '_'], "");
+    let (neg, rest) = if let Some(r) = up.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = up.strip_prefix("NEGATIVE") {
+        (true, r)
+    } else if let Some(r) = up.strip_prefix('+') {
+        (false, r)
+    } else if let Some(r) = up.strip_prefix("POSITIVE") {
+        (false, r)
+    } else {
+        (false, up.as_str())
+    };
+    let letter = match rest {
+        "X" => "X",
+        "Y" => "Y",
+        "Z" => "Z",
+        _ => {
+            return Err(invalid(format!(
+                "unknown axis '{value}' (X, Y, Z, -X, -Y, -Z)"
+            )));
+        }
+    };
+    Ok((neg, letter))
+}
+
+/// The typed export fields as this exporter's own keyword arguments.
+/// has tells whether the operator takes an option.
+fn typed_options(
+    a: &ExportArgs,
+    ext: &str,
+    has: impl Fn(&str) -> bool,
+    notes: &mut Vec<String>,
+) -> Result<Map<String, Value>, OpErr> {
+    let fmt = ext.to_uppercase();
+    let mut out = Map::new();
+    let first = |keys: &[&'static str]| keys.iter().copied().find(|k| has(k));
+    if let Some(tri) = a.triangulate {
+        match first(&[
+            "use_triangles",
+            "export_triangulated_mesh",
+            "triangulate_meshes",
+            "triangulate",
+        ]) {
+            Some(k) => {
+                out.insert(k.into(), json!(tri));
+            }
+            None if matches!(ext, "glb" | "gltf" | "stl") => {
+                if !tri {
+                    return Err(invalid(format!(
+                        "{fmt} always stores triangles; triangulate=false is not possible"
+                    )));
+                }
+                notes.push(format!("{fmt} always stores triangles."));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "the {fmt} exporter has no triangulate option"
+                )));
+            }
+        }
+    }
+    if let Some(scale) = a.unit_scale {
+        if !(scale > 0.0 && scale.is_finite()) {
+            return Err(invalid("unit_scale must be a positive number"));
+        }
+        if !has("global_scale") {
+            return Err(invalid(format!(
+                "the {fmt} exporter has no scale option (FBX, OBJ, STL, PLY and Alembic do); scale the objects or the scene unit instead"
+            )));
+        }
+        out.insert("global_scale".into(), json!(scale));
+    }
+    // FBX writes -Z, the other exporters NEGATIVE_Z.
+    let short = |(neg, letter): (bool, &str)| format!("{}{letter}", if neg { "-" } else { "" });
+    let long =
+        |(neg, letter): (bool, &str)| format!("{}{letter}", if neg { "NEGATIVE_" } else { "" });
+    if let Some(f) = &a.axis_forward {
+        let ax = axis(f)?;
+        if has("axis_forward") {
+            out.insert("axis_forward".into(), json!(short(ax)));
+        } else if has("forward_axis") {
+            out.insert("forward_axis".into(), json!(long(ax)));
+        } else if has("export_global_forward_selection") {
+            out.insert("export_global_forward_selection".into(), json!(long(ax)));
+            out.insert("convert_orientation".into(), json!(true));
+        } else {
+            return Err(invalid(format!(
+                "the {fmt} exporter has no forward axis option"
+            )));
+        }
+    }
+    if let Some(u) = &a.axis_up {
+        let ax = axis(u)?;
+        if has("axis_up") {
+            out.insert("axis_up".into(), json!(short(ax)));
+        } else if has("up_axis") {
+            out.insert("up_axis".into(), json!(long(ax)));
+        } else if has("export_global_up_selection") {
+            out.insert("export_global_up_selection".into(), json!(long(ax)));
+            out.insert("convert_orientation".into(), json!(true));
+        } else if has("export_yup") {
+            match ax {
+                (false, "Y") => out.insert("export_yup".into(), json!(true)),
+                (false, "Z") => out.insert("export_yup".into(), json!(false)),
+                _ => {
+                    return Err(invalid(format!(
+                        "the {fmt} exporter writes Y or Z up, not {u}"
+                    )));
+                }
+            };
+        } else {
+            return Err(invalid(format!("the {fmt} exporter has no up axis option")));
+        }
+    }
+    Ok(out)
+}
+
+/// Helpers for verify_reimport: what an export should contain, and a
+/// scratch import that removes every datablock it brought in.
+const VERIFY: &CStr = cr#"
+import bpy
+
+SKIP = {"window_managers", "screens", "workspaces"}
+
+def ids():
+    out = {}
+    for p in bpy.data.bl_rna.properties:
+        if p.type != "COLLECTION" or p.identifier in SKIP:
+            continue
+        coll = getattr(bpy.data, p.identifier, None)
+        try:
+            items = list(coll)
+        except TypeError:
+            continue
+        for i in items:
+            if isinstance(i, bpy.types.ID):
+                out[i.as_pointer()] = i
+    return out
+
+def geometry(objs, evaluated):
+    """Mesh objects, triangles and materials used by faces."""
+    dg = bpy.context.evaluated_depsgraph_get() if evaluated else None
+    count = tris = 0
+    mats = set()
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        src = o.evaluated_get(dg) if dg else o
+        me = src.to_mesh() if dg else o.data
+        count += 1
+        tris += len(me.loops) - 2 * len(me.polygons)
+        idx = [0] * len(me.polygons)
+        me.polygons.foreach_get("material_index", idx)
+        slots = src.material_slots
+        for i in set(idx):
+            if i < len(slots) and slots[i].material is not None:
+                mats.add(slots[i].material.name)
+        if dg:
+            src.to_mesh_clear()
+    return count, tris, len(mats)
+
+def begin(name):
+    vl = bpy.context.view_layer
+    state = {
+        "before": ids(),
+        "selected": [o for o in vl.objects if o.select_get()],
+        "active": vl.objects.active,
+        "layer": vl.active_layer_collection,
+    }
+    coll = bpy.data.collections.new(name)
+    bpy.context.scene.collection.children.link(coll)
+    vl.active_layer_collection = vl.layer_collection.children[coll.name]
+    return state
+
+def measure(state):
+    new = [i for p, i in ids().items() if p not in state["before"]]
+    return geometry([i for i in new if isinstance(i, bpy.types.Object)], False)
+
+def finish(state):
+    vl = bpy.context.view_layer
+    try:
+        vl.active_layer_collection = state["layer"]
+    except Exception:
+        pass
+    new = [i for p, i in ids().items() if p not in state["before"]]
+    if new:
+        bpy.data.batch_remove(new)
+    for o in vl.objects:
+        o.select_set(False)
+    for o in state["selected"]:
+        try:
+            o.select_set(True)
+        except Exception:
+            pass
+    vl.objects.active = state["active"]
+    return len([p for p in ids() if p not in state["before"]])
+"#;
+
+/// Imports the written file into a scratch collection, measures it and
+/// removes everything the import created. Returns the measurement and how
+/// many datablocks could not be removed.
+fn reimport<'py>(
+    py: Python<'py>,
+    helpers: &Bound<'py, PyDict>,
+    path: &str,
+    ext: &str,
+) -> Result<(Value, usize), OpErr> {
+    let Some(op_path) = importer(ext) else {
+        return Err(invalid(format!("cannot re-import '.{ext}' to verify it")));
+    };
+    let call = |name: &str, args: (Obj<'py>,)| -> Result<Obj<'py>, OpErr> {
+        helpers
+            .get_item(name)?
+            .ok_or_else(|| invalid("the verify helper is missing"))?
+            .call1(args)
+            .map_err(|e| invalid(format!("verify_reimport failed: {}", describe(py, &e))))
+    };
+    let state = call(
+        "begin",
+        (pyo3::types::PyString::new(py, "_bmcp_verify_reimport").into_any(),),
+    )?;
+    let measured = (|| {
+        let op = bpy(py)?.g("ops")?.path(op_path)?;
+        let mut base = Map::new();
+        base.insert("filepath".into(), json!(path));
+        let kw = op_kwargs(py, &op, &base, &Map::new())?;
+        let ov = ctx::enter(py)?;
+        let result = call_op(py, op_path, &kw);
+        ov.exit();
+        result?;
+        call("measure", (state.clone(),))
+    })();
+    let left: usize = call("finish", (state,))?.extract()?;
+    Ok((geometry_json(&measured?)?, left))
+}
+
+/// The (mesh objects, triangles, materials) tuple of the geometry helper.
+fn geometry_json(v: &Obj<'_>) -> PyResult<Value> {
+    let (objects, triangles, materials): (u64, u64, u64) = v.extract()?;
+    Ok(json!({"objects": objects, "triangles": triangles, "materials": materials}))
+}
+
 pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
@@ -236,6 +481,43 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     base.insert(exp.selection.to_string(), json!(use_selection));
     base.insert("filepath".into(), json!(a.path));
     let op = bpy.g("ops")?.path(exp.op)?;
+    let props = op.call_method0("get_rna_type")?.g("properties")?;
+    let has = |k: &str| props.call_method1("get", (k,)).is_ok_and(|p| !p.is_none());
+    let mut notes = Vec::new();
+    let typed = typed_options(a, &ext, has, &mut notes)?;
+    base.extend(typed.clone());
+    // Whether the file holds the meshes with their modifiers applied.
+    let applied = ["export_apply", "use_mesh_modifiers", "apply_modifiers"]
+        .iter()
+        .filter_map(|k| a.options.get(*k).or_else(|| base.get(*k)))
+        .all(|v| v.as_bool() != Some(false));
+    let verify = if a.verify_reimport {
+        let helpers = PyDict::new(py);
+        py.run(VERIFY, Some(&helpers), None)?;
+        let exported: Vec<Obj<'_>> = if !targets.is_empty() {
+            targets.clone()
+        } else if a.selected {
+            all.iter()
+                .filter(|o| {
+                    o.call_method0("select_get")
+                        .and_then(|s| s.is_truthy())
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        } else {
+            all.clone()
+        };
+        update(py);
+        let expected = helpers
+            .get_item("geometry")?
+            .ok_or_else(|| invalid("the verify helper is missing"))?
+            .call1((exported, applied))
+            .map_err(|e| invalid(format!("verify_reimport failed: {}", describe(py, &e))))?;
+        Some((helpers, geometry_json(&expected)?))
+    } else {
+        None
+    };
     let ov = ctx::enter(py)?;
     let result = (|| {
         let kw = op_kwargs(py, &op, &base, &a.options)?;
@@ -258,13 +540,78 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             a.path
         ))
     })?;
-    Ok(Reply::text(format!(
+    let mut text = format!(
         "Exported {count} object(s){} to {} ({}, {}){preset_name}.",
         if use_selection { "" } else { " (whole scene)" },
         a.path,
         ext.to_uppercase(),
         human_size(size)
-    )))
+    );
+    for note in &notes {
+        text.push(' ');
+        text.push_str(note);
+    }
+    let mut data = json!({
+        "path": a.path,
+        "format": ext,
+        "bytes": size,
+        "objects": count,
+        "whole_scene": !use_selection,
+        "options": typed,
+    });
+    if let Some((helpers, mut expected)) = verify {
+        // STL and PLY files hold one merged mesh, without materials.
+        let merged = matches!(ext.as_str(), "stl" | "ply");
+        let no_materials = merged || ext == "abc";
+        if merged && expected["objects"].as_u64().unwrap_or(0) > 1 {
+            expected["objects"] = json!(1);
+        }
+        let (imported, left) = reimport(py, &helpers, &a.path, &ext)?;
+        let same = |k: &str| expected[k] == imported[k];
+        let objects_ok = same("objects");
+        let tris_ok = same("triangles");
+        let materials_ok = if no_materials {
+            None
+        } else {
+            Some(same("materials"))
+        };
+        let parity = objects_ok && tris_ok && materials_ok.unwrap_or(true);
+        let show = |v: &Value| {
+            format!(
+                "{} mesh object(s), {} tris{}",
+                v["objects"],
+                v["triangles"],
+                if no_materials {
+                    String::new()
+                } else {
+                    format!(", {} material(s)", v["materials"])
+                }
+            )
+        };
+        text.push_str(&format!(
+            "\nRe-import check: {} (expected {}): {}. {}",
+            show(&imported),
+            show(&expected),
+            if parity { "match" } else { "MISMATCH" },
+            if left == 0 {
+                "The scratch import was removed; the scene is unchanged.".to_string()
+            } else {
+                format!("{left} datablock(s) from the scratch import could not be removed.")
+            }
+        ));
+        data["verify"] = json!({
+            "expected": expected,
+            "imported": imported,
+            "match": {"objects": objects_ok, "triangles": tris_ok, "materials": materials_ok},
+            "parity": parity,
+            "leftovers": left,
+        });
+    }
+    Ok(Reply {
+        text,
+        data: Some(data),
+        ..Default::default()
+    })
 }
 
 pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {

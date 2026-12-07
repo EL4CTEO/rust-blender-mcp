@@ -117,7 +117,9 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    result.structured_content = reply.data;
+    result
 }
 
 impl BlenderServer {
@@ -349,7 +351,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Export to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic. Presets set axes, scale and options for the destination: unity, unreal, godot, web, print. Exports the given objects, else the selection, else the scene; the selection is left as it was."
+        description = "Export to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic. Presets set axes, scale and options for the destination: unity, unreal, godot, web, print; triangulate, unit_scale, axis_forward and axis_up map to each format's own options. verify_reimport reads the written file back and reports whether its objects, triangles and materials match, leaving the scene untouched. Exports the given objects, else the selection, else the scene; the selection is left as it was."
     )]
     async fn export(
         &self,
@@ -514,7 +516,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object, symmetrize. Reports counts before and after. The fixes for what check reports."
+        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object (applied, or kept as a live modifier), symmetrize, and modelling on parts of a mesh: extrude, inset, bevel, set_face_material, set_sharp. select restricts an edit to faces, edges or vertices by index, material or bounding box. preserve_normals keeps custom split normals through triangulate, dissolve and shade_auto. Reports counts before and after. The fixes for what check reports."
     )]
     async fn mesh_edit(
         &self,

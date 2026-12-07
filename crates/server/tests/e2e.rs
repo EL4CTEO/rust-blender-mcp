@@ -646,3 +646,257 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_edit_subelement_ops_and_verified_export() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let faces = |out: &Outcome| out.data["objects"][0]["after"]["faces"].as_u64().unwrap();
+
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Sub", "options": {"size": 2}}),
+    );
+    mcp.ok(
+        "material",
+        json!({"name": "E2E_Top", "base_color": [0.9, 0.2, 0.1]}),
+    );
+    let top = json!({"bounds": [[-5, -5, 0.5], [5, 5, 5]]});
+
+    // Sub-element selection by bounds: only the top face.
+    let painted = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "set_face_material", "material": "E2E_Top", "select": top}),
+    );
+    assert_eq!(painted.data["objects"][0]["changed"], 1, "{}", painted.text);
+    assert_eq!(painted.data["objects"][0]["selected"]["faces"], 1);
+    let missing = mcp.call(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "set_face_material", "material": "E2E_Nope"}),
+    );
+    assert!(
+        missing.error && missing.text.contains("E2E_Top"),
+        "{}",
+        missing.text
+    );
+    let empty = mcp.call(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "inset", "distance": 0.1,
+               "select": {"bounds": [[5, 5, 5], [6, 6, 6]]}}),
+    );
+    assert!(
+        empty.error && empty.text.contains("matched no face"),
+        "{}",
+        empty.text
+    );
+    let wrong_op = mcp.call(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "remesh", "select": top}),
+    );
+    assert!(wrong_op.error, "{}", wrong_op.text);
+
+    let inset = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "inset", "distance": 0.2, "select": top}),
+    );
+    assert_eq!(faces(&inset), 10, "{}", inset.text);
+    let extruded = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "extrude", "distance": 0.5,
+               "select": {"bounds": [[-0.5, -0.5, 0.5], [0.5, 0.5, 5]]}}),
+    );
+    assert_eq!(faces(&extruded), 14, "{}", extruded.text);
+    let dims = mcp.ok(
+        "exec",
+        json!({"code": "round(D.objects['E2E_Sub'].dimensions.z, 4)", "read_only": true}),
+    );
+    assert!(dims.text.contains("2.5"), "{}", dims.text);
+    let beveled = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "bevel", "distance": 0.05, "segments": 2,
+               "select": {"domain": "edge", "bounds": [[-5, -5, 1.4], [5, 5, 5]]}}),
+    );
+    assert_eq!(
+        beveled.data["objects"][0]["selected"]["edges"], 4,
+        "{}",
+        beveled.text
+    );
+    assert!(faces(&beveled) > 14, "{}", beveled.text);
+    let top_material = mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['E2E_Sub']\nf = max(o.data.polygons, key=lambda p: p.center.z)\n(o.material_slots[f.material_index].material.name, round(f.center.z, 3))",
+               "read_only": true}),
+    );
+    assert!(
+        top_material.text.contains("('E2E_Top', 1.5)"),
+        "{}",
+        top_material.text
+    );
+
+    // Sharp edges by angle, then cleared by selection.
+    let sharp = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "set_sharp", "angle": 60}),
+    );
+    let marked = sharp.data["objects"][0]["changed"].as_u64().unwrap();
+    assert!(marked >= 12, "{}", sharp.text);
+    let value = |out: Outcome| -> u64 {
+        out.text
+            .trim()
+            .trim_start_matches("=>")
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("not a number: {}", out.text))
+    };
+    let count_sharp = json!({"code": "sum(1 for e in D.objects['E2E_Sub'].data.edges if e.use_edge_sharp)", "read_only": true});
+    assert_eq!(value(mcp.ok("exec", count_sharp.clone())), marked);
+    mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "set_sharp", "mode": "clear",
+               "select": {"domain": "edge", "bounds": [[-5, -5, -5], [5, 5, 0]]}}),
+    );
+    let left = value(mcp.ok("exec", count_sharp));
+    assert!(left > 0 && left < marked, "{left} of {marked}");
+
+    // Custom normals survive triangulation when asked.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Normals", "location": [5, 0, 0]}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "me = D.objects['E2E_Normals'].data\nfor p in me.polygons: p.use_smooth = True\nme.normals_split_custom_set([(0, 0, 1)] * len(me.loops))"}),
+    );
+    let kept = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Normals"], "op": "triangulate", "preserve_normals": true}),
+    );
+    assert_eq!(
+        kept.data["objects"][0]["custom_normals_preserved"], true,
+        "{}",
+        kept.text
+    );
+    assert!(
+        kept.text.contains("custom normals preserved"),
+        "{}",
+        kept.text
+    );
+    let normals = mcp.ok(
+        "exec",
+        json!({"code": "me = D.objects['E2E_Normals'].data\n(me.has_custom_normals, len(me.polygons), min(n.vector.z for n in me.corner_normals) > 0.99, me.attributes.get('_bmcp_normals') is None)",
+               "read_only": true}),
+    );
+    assert!(
+        normals.text.contains("(True, 12, True, True)"),
+        "{}",
+        normals.text
+    );
+    let not_here = mcp.call(
+        "mesh_edit",
+        json!({"objects": ["E2E_Normals"], "op": "flip", "preserve_normals": true}),
+    );
+    assert!(not_here.error, "{}", not_here.text);
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["E2E_Normals"]}),
+    );
+
+    // A boolean that stays a live modifier, with the cutter kept.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "E2E_Cutter", "location": [1, 1, -1], "options": {"size": 1}}),
+    );
+    let live = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Sub"], "op": "boolean", "other": "E2E_Cutter",
+               "keep_modifier": true, "solver": "FAST"}),
+    );
+    assert_eq!(
+        live.data["objects"][0]["modifier"], "Boolean",
+        "{}",
+        live.text
+    );
+    let base_tris = live.data["objects"][0]["after"]["tris"].as_u64().unwrap();
+    let eval_tris = live.data["objects"][0]["evaluated"]["tris"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(base_tris, eval_tris, "{}", live.text);
+    let state = mcp.ok(
+        "exec",
+        json!({"code": "m = D.objects['E2E_Sub'].modifiers['Boolean']\n(m.object.name, m.solver in ('FAST', 'FLOAT'), D.objects['E2E_Cutter'].display_type)",
+               "read_only": true}),
+    );
+    assert!(
+        state.text.contains("('E2E_Cutter', True, 'WIRE')"),
+        "{}",
+        state.text
+    );
+
+    // Export with a re-import check that leaves nothing behind.
+    let census = json!({"code": "(sorted(o.name for o in D.objects), len(D.meshes), len(D.materials), len(D.collections), len(D.images), len(D.node_groups), C.view_layer.objects.active.name if C.view_layer.objects.active else None)",
+                        "read_only": true});
+    let before = mcp.ok("exec", census.clone()).text;
+    let path = std::env::temp_dir().join(format!("bmcp_e2e_verify_{}.glb", std::process::id()));
+    let path_s = path.to_string_lossy().to_string();
+    let bad_scale = mcp.call(
+        "export",
+        json!({"path": path_s, "objects": ["E2E_Sub"], "unit_scale": 100}),
+    );
+    assert!(
+        bad_scale.error && bad_scale.text.contains("scale"),
+        "{}",
+        bad_scale.text
+    );
+    let exported = mcp.ok(
+        "export",
+        json!({"path": path_s, "objects": ["E2E_Sub"], "triangulate": true, "axis_up": "Y",
+               "verify_reimport": true}),
+    );
+    let verify = &exported.data["verify"];
+    assert_eq!(verify["parity"], true, "{}", exported.text);
+    assert_eq!(verify["expected"]["objects"], 1, "{}", exported.text);
+    assert_eq!(verify["imported"]["objects"], 1, "{}", exported.text);
+    assert_eq!(
+        verify["expected"]["triangles"],
+        json!(eval_tris),
+        "{}",
+        exported.text
+    );
+    assert_eq!(
+        verify["imported"]["triangles"], verify["expected"]["triangles"],
+        "{}",
+        exported.text
+    );
+    assert_eq!(verify["imported"]["materials"], 1, "{}", exported.text);
+    assert_eq!(verify["leftovers"], 0, "{}", exported.text);
+    assert_eq!(exported.data["options"]["export_yup"], true);
+    assert!(
+        exported.text.contains("match") && exported.text.contains("scene is unchanged"),
+        "{}",
+        exported.text
+    );
+    assert_eq!(mcp.ok("exec", census).text, before);
+    let scratch = mcp.ok(
+        "exec",
+        json!({"code": "[c.name for c in D.collections if c.name.startswith('_bmcp')]", "read_only": true}),
+    );
+    assert!(scratch.text.contains("[]"), "{}", scratch.text);
+    std::fs::remove_file(&path).unwrap();
+
+    let fbx = path.with_extension("fbx");
+    let fbx_out = mcp.ok(
+        "export",
+        json!({"path": fbx.to_string_lossy(), "objects": ["E2E_Sub"], "triangulate": true,
+               "unit_scale": 1.0, "axis_forward": "-Z", "axis_up": "Y", "verify_reimport": true}),
+    );
+    assert_eq!(
+        fbx_out.data["options"]["use_triangles"], true,
+        "{}",
+        fbx_out.text
+    );
+    assert_eq!(fbx_out.data["options"]["axis_forward"], "-Z");
+    assert_eq!(fbx_out.data["verify"]["parity"], true, "{}", fbx_out.text);
+    std::fs::remove_file(&fbx).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}

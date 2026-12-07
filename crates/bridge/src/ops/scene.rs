@@ -31,6 +31,16 @@ pub fn mesh_counts(mesh: &Obj<'_>) -> PyResult<(usize, usize, usize)> {
     Ok((mesh.g("vertices")?.len()?, faces, tris))
 }
 
+/// Vertex, face and triangle counts with the modifier stack applied.
+pub fn evaluated_counts(py: Python<'_>, o: &Obj<'_>) -> PyResult<(usize, usize, usize)> {
+    let depsgraph = bpy(py)?.path("context.evaluated_depsgraph_get")?.call0()?;
+    let eval = o.call_method1("evaluated_get", (&depsgraph,))?;
+    let mesh = eval.call_method0("to_mesh")?;
+    let counts = mesh_counts(&mesh);
+    eval.call_method0("to_mesh_clear")?;
+    counts
+}
+
 fn collection_tree(coll: &Obj<'_>, depth: usize, out: &mut Vec<String>) -> PyResult<()> {
     if out.len() >= 30 {
         return Ok(());
