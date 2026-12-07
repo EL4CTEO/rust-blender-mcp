@@ -646,3 +646,54 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn async_render_job_start_poll_and_cropped_image() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    let out_path = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    let started = mcp.ok(
+        "render",
+        json!({
+            "action": "start",
+            "engine": "CYCLES",
+            "samples": 1,
+            "resolution": [96, 64],
+            "output": out_path
+        }),
+    );
+    let job_id = started.data["job_id"]
+        .as_str()
+        .expect("job_id returned")
+        .to_string();
+
+    // Active session stays responsive immediately while background worker runs.
+    mcp.ok("scene", json!({}));
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut final_state = String::new();
+    let mut last_data = json!({});
+    while Instant::now() < deadline {
+        let st = mcp.ok("render", json!({"action": "status", "job_id": job_id}));
+        last_data = st.data.clone();
+        final_state = st.data["state"].as_str().unwrap_or("").to_string();
+        if final_state != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(final_state, "succeeded", "job data: {last_data}");
+
+    let img = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": job_id, "crop": [0.0, 0.0, 0.5, 0.5], "preview_size": 96}),
+    );
+    assert_eq!(img.images, 1, "{}", img.text);
+    assert_eq!(img.data["full_size"], json!([96, 64]));
+    assert_eq!(img.data["preview_size"], json!([48, 32]));
+
+    let _ = std::fs::remove_file(&out_path);
+    mcp.ok("session", json!({"action": "close"}));
+}

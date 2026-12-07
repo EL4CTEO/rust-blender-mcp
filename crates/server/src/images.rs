@@ -191,6 +191,44 @@ pub fn preview(bytes: &[u8], max_side: u32) -> anyhow::Result<Vec<u8>> {
     to_jpeg(&fit(img, max_side), 88)
 }
 
+/// Encodes one rendered image (PNG/JPEG/BMP/etc.), optionally cropping to a
+/// normalized [x0, y0, x1, y1] rectangle (top-left origin), as a scaled JPEG.
+/// Returns (jpeg_bytes, full_size, preview_size).
+pub fn crop_preview(
+    bytes: &[u8],
+    crop: Option<[f32; 4]>,
+    max_side: u32,
+) -> anyhow::Result<(Vec<u8>, [u32; 2], [u32; 2])> {
+    let mut img = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .decode()
+        .context("decoding rendered image")?;
+    let full = [img.width(), img.height()];
+    if let Some([x0, y0, x1, y1]) = crop {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&x0)
+                && (0.0..=1.0).contains(&y0)
+                && (0.0..=1.0).contains(&x1)
+                && (0.0..=1.0).contains(&y1)
+                && x1 > x0
+                && y1 > y0,
+            "crop must be [x0, y0, x1, y1] within 0..1 with x1 > x0 and y1 > y0"
+        );
+        let px = (x0 * full[0] as f32).floor() as u32;
+        let py = (y0 * full[1] as f32).floor() as u32;
+        let pw = (((x1 - x0) * full[0] as f32).round() as u32)
+            .max(1)
+            .min(full[0].saturating_sub(px));
+        let ph = (((y1 - y0) * full[1] as f32).round() as u32)
+            .max(1)
+            .min(full[1].saturating_sub(py));
+        img = img.crop_imm(px, py, pw, ph);
+    }
+    let flat = fit(flatten(img), max_side.max(1));
+    let preview_size = [flat.width(), flat.height()];
+    Ok((to_jpeg(&flat, 85)?, full, preview_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

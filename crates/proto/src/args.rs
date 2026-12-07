@@ -88,12 +88,8 @@ impl Op {
             Op::Exec(a) => !a.read_only,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
             Op::File(a) => !matches!(a.action, FileAction::Info),
-            Op::Render(_)
-            | Op::MeshSet(_)
-            | Op::Export(_)
-            | Op::Import(_)
-            | Op::Undo(_)
-            | Op::Asset(_) => true,
+            Op::Render(a) => !matches!(a.action, RenderAction::Status | RenderAction::Image),
+            Op::MeshSet(_) | Op::Export(_) | Op::Import(_) | Op::Undo(_) | Op::Asset(_) => true,
         }
     }
 }
@@ -234,9 +230,34 @@ pub struct LookArgs {
     pub size: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum RenderAction {
+    /// Blocking render inside the active Blender instance (default).
+    #[default]
+    Run,
+    /// Snapshot the scene and start a non-blocking background render worker, returning a job_id immediately.
+    Start,
+    /// Check progress and result of a background render job (or list all jobs when job_id is omitted).
+    Status,
+    /// Stop a running background render job.
+    Cancel,
+    /// Fetch a preview image (optionally cropped) from a completed background render job.
+    Image,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenderArgs {
+    #[serde(default)]
+    pub action: RenderAction,
+    /// Background render job id (for status, cancel, image).
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Normalized crop rectangle [x0, y0, x1, y1] in 0..1 (top-left origin) for action=image.
+    #[serde(default)]
+    pub crop: Option<[f32; 4]>,
     /// CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH. Default: the scene's engine.
     #[serde(default)]
     pub engine: Option<String>,

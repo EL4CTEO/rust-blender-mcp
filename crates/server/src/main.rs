@@ -1,6 +1,7 @@
 mod assets;
 mod client;
 mod images;
+mod jobs;
 mod sessions;
 mod setup;
 mod tools;

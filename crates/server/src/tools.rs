@@ -3,13 +3,14 @@
 
 use crate::assets::{self, AssetKind};
 use crate::client::{CallError, Progress};
+use crate::jobs::RenderJobs;
 use crate::sessions::{Sessions, discover};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, CheckArgs, DocsArgs, ExecArgs, ExportArgs, FailKind,
-    FileArgs, ImportArgs, InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs,
-    MeshGetArgs, MeshSetArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderArgs, Reply,
-    SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
+    FileAction, FileArgs, ImportArgs, InspectArgs, LookArgs, MaterialArgs, MeasureArgs,
+    MeshEditArgs, MeshGetArgs, MeshSetArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderAction,
+    RenderArgs, Reply, SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
 };
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
 use rmcp::model::{
@@ -34,6 +35,7 @@ const INSTRUCTIONS: &str = include_str!("instructions.md");
 #[derive(Clone)]
 pub struct BlenderServer {
     sessions: Arc<Sessions>,
+    jobs: Arc<RenderJobs>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -124,6 +126,7 @@ impl BlenderServer {
     pub fn new(sessions: Arc<Sessions>) -> Self {
         Self {
             sessions,
+            jobs: RenderJobs::new(),
             tool_router: Self::tool_router(),
         }
     }
@@ -279,7 +282,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): a still or an animation, saved to disk. Returns a preview and structured metadata about the canvas, region, last frame and detected still output. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still/animation (action=run, default), or non-blocking background worker from a checkpoint snapshot (action=start -> status -> image with optional normalized crop, or cancel). For quick checks use look."
     )]
     async fn render(
         &self,
@@ -288,22 +291,135 @@ impl BlenderServer {
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let max_side = args.preview_size.unwrap_or(1024);
-        // Clients that sent a progress token get one notification per frame.
-        let progress = meta.get_progress_token().map(|token| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(f32, String)>();
-            tokio::spawn(async move {
-                while let Some((fraction, message)) = rx.recv().await {
-                    let update = ProgressNotificationParam::new(token.clone(), fraction as f64)
-                        .with_total(1.0)
-                        .with_message(message);
-                    if peer.notify_progress(update).await.is_err() {
-                        break;
-                    }
+        match args.action {
+            RenderAction::Start => {
+                if self.sessions.cfg.read_only {
+                    return Ok(error_result("Denied: the server is in read-only mode."));
                 }
-            });
-            tx
-        });
-        self.run_visual(Op::Render(args), max_side, progress).await
+                let ckpt = std::env::temp_dir().join(format!(
+                    "bmcp_ckpt_{}_{}.blend",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let ckpt_s = ckpt.to_string_lossy().replace('\\', "/");
+                if let Err(e) = self
+                    .call(Op::File(FileArgs {
+                        action: FileAction::SaveCopy,
+                        path: Some(ckpt_s),
+                        ..Default::default()
+                    }))
+                    .await
+                {
+                    return Ok(e);
+                }
+                match self
+                    .jobs
+                    .start(self.sessions.cfg.blender.as_deref(), ckpt, &args)
+                {
+                    Ok(data) => {
+                        let mut res = text_result(format!(
+                            "Started background render job {} -> {}. Poll with render(action='status', job_id='{}').",
+                            data["job_id"].as_str().unwrap_or(""),
+                            data["output"].as_str().unwrap_or(""),
+                            data["job_id"].as_str().unwrap_or("")
+                        ));
+                        res.structured_content = Some(data);
+                        Ok(res)
+                    }
+                    Err(e) => Ok(error_result(format!("{e:#}"))),
+                }
+            }
+            RenderAction::Status => match self.jobs.status(args.job_id.as_deref()) {
+                Ok((text, data)) => {
+                    let mut res = text_result(text);
+                    res.structured_content = Some(data);
+                    Ok(res)
+                }
+                Err(e) => Ok(error_result(format!("{e:#}"))),
+            },
+            RenderAction::Cancel => {
+                let Some(id) = args.job_id.as_deref() else {
+                    return Ok(error_result("cancel needs job_id"));
+                };
+                match self.jobs.cancel(id) {
+                    Ok((text, data)) => {
+                        let mut res = text_result(text);
+                        res.structured_content = Some(data);
+                        Ok(res)
+                    }
+                    Err(e) => Ok(error_result(format!("{e:#}"))),
+                }
+            }
+            RenderAction::Image => {
+                let Some(id) = args.job_id.as_deref() else {
+                    return Ok(error_result("image needs job_id"));
+                };
+                let (path, mut data) = match self.jobs.output_for_image(id) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(error_result(format!("{e:#}"))),
+                };
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => return Ok(error_result(format!("reading {}: {e}", path.display()))),
+                };
+                let crop = args.crop;
+                let encoded = tokio::task::spawn_blocking(move || {
+                    crate::images::crop_preview(&bytes, crop, max_side.max(1))
+                })
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                match encoded {
+                    Ok((jpeg, full, prev)) => {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("full_size".into(), json!(full));
+                            obj.insert("preview_size".into(), json!(prev));
+                            if let Some(c) = crop {
+                                obj.insert("crop".into(), json!(c));
+                            }
+                        }
+                        let mut res = CallToolResult::success(vec![
+                            ContentBlock::text(format!(
+                                "Render job {id}: {} ({}x{}, preview {}x{}).",
+                                path.display(),
+                                full[0],
+                                full[1],
+                                prev[0],
+                                prev[1]
+                            )),
+                            ContentBlock::image(
+                                base64::engine::general_purpose::STANDARD.encode(jpeg),
+                                "image/jpeg",
+                            ),
+                        ]);
+                        res.structured_content = Some(data);
+                        Ok(res)
+                    }
+                    Err(e) => Ok(error_result(format!("{e:#}"))),
+                }
+            }
+            RenderAction::Run => {
+                // Clients that sent a progress token get one notification per frame.
+                let progress = meta.get_progress_token().map(|token| {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(f32, String)>();
+                    tokio::spawn(async move {
+                        while let Some((fraction, message)) = rx.recv().await {
+                            let update =
+                                ProgressNotificationParam::new(token.clone(), fraction as f64)
+                                    .with_total(1.0)
+                                    .with_message(message);
+                            if peer.notify_progress(update).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    tx
+                });
+                self.run_visual(Op::Render(args), max_side, progress).await
+            }
+        }
     }
 
     #[tool(
