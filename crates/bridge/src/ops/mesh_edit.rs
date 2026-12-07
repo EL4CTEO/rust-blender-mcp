@@ -3,9 +3,10 @@
 //! temporary modifier.
 
 use crate::error::{OpErr, OpResult, describe, invalid};
+use crate::ops::io::call_op;
 use crate::ops::modifier::apply_one;
 use crate::ops::scene::mesh_counts;
-use crate::ops::util::{object_mode, rad, remove_orphans, update};
+use crate::ops::util::{object_mode, rad, remove_orphans, select_only, update};
 use crate::px::{Obj, Px, bpy, foreach_set_bool};
 use crate::rna::assign;
 use crate::{kwargs, lookup};
@@ -327,6 +328,22 @@ fn one(
                     ("solver", json!("EXACT")),
                 ],
             )
+        }
+        MeshEditOp::SeparateLoose | MeshEditOp::SeparateMaterial => {
+            let mode = if a.op == MeshEditOp::SeparateLoose {
+                "LOOSE"
+            } else {
+                "MATERIAL"
+            };
+            let sel = select_only(py, std::slice::from_ref(o))?;
+            let res = (|| -> Result<(), OpErr> {
+                call_op(py, "object.mode_set", &kwargs!(py, "mode" => "EDIT"))?;
+                let sep = call_op(py, "mesh.separate", &kwargs!(py, "type" => mode));
+                let _ = call_op(py, "object.mode_set", &kwargs!(py, "mode" => "OBJECT"));
+                sep
+            })();
+            sel.restore();
+            res
         }
     }
 }

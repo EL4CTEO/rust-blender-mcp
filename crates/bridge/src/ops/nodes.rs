@@ -253,6 +253,16 @@ fn find_socket<'py>(
     })
 }
 
+fn socket_value_attr(sock: &Obj<'_>) -> Option<&'static str> {
+    if sock.hasattr("default_value").unwrap_or(false) {
+        Some("default_value")
+    } else if sock.hasattr("value").unwrap_or(false) {
+        Some("value")
+    } else {
+        None
+    }
+}
+
 fn set_socket_value(
     py: Python<'_>,
     sock: &Obj<'_>,
@@ -260,35 +270,34 @@ fn set_socket_value(
     node: &str,
 ) -> Result<(), OpErr> {
     let name = sock.string("name")?;
-    if !sock.hasattr("default_value")? {
+    let Some(attr) = socket_value_attr(sock) else {
         return Err(invalid(format!(
             "socket '{name}' of '{node}' ({}) holds no value; connect it with a link instead",
             sock.string("bl_idname")?
         )));
-    }
+    };
     let data = bpy(py)?.g("data")?;
     let result = match (socket_collection(&sock.string("bl_idname")?), value) {
-        (Some(coll), Value::String(n)) => sock.setattr(
-            "default_value",
-            lookup::by_name(&data.g(coll)?, "datablock", n)?,
-        ),
+        (Some(coll), Value::String(n)) => {
+            sock.setattr(attr, lookup::by_name(&data.g(coll)?, "datablock", n)?)
+        }
         _ => {
             let mut v = value.clone();
             // Colours take four components: add alpha when only RGB is given.
-            if let (Value::Array(items), Ok(cur)) = (&mut v, sock.g("default_value")?.len())
+            if let (Value::Array(items), Ok(cur)) = (&mut v, sock.g(attr)?.len())
                 && cur == 4
                 && items.len() == 3
             {
                 items.push(json!(1.0));
             }
-            sock.setattr("default_value", json_to_py(py, &v)?)
+            sock.setattr(attr, json_to_py(py, &v)?)
         }
     };
     result.map_err(|e| {
         invalid(format!(
             "cannot set socket '{name}' of '{node}' to {value}: {}; current value is {}",
             describe(py, &e),
-            fmt_value(&sock.g("default_value").unwrap())
+            fmt_value(&sock.g(attr).unwrap())
         ))
     })
 }
@@ -459,7 +468,10 @@ fn dump_node(node: &Obj<'_>, fresh: Option<&Obj<'_>>, base: &HashSet<String>) ->
             if !enabled(s) || (only_unlinked && s.b("is_linked")?) {
                 continue;
             }
-            let Ok(v) = s.getattr("default_value") else {
+            let Some(attr) = socket_value_attr(s) else {
+                continue;
+            };
+            let Ok(v) = s.getattr(attr) else {
                 continue;
             };
             let value = py_to_json(&v);
@@ -467,7 +479,7 @@ fn dump_node(node: &Obj<'_>, fresh: Option<&Obj<'_>>, base: &HashSet<String>) ->
             let same = fresh_socks
                 .iter()
                 .find(|f| f.string("identifier").is_ok_and(|i| i == id))
-                .and_then(|f| f.getattr("default_value").ok())
+                .and_then(|f| f.getattr(attr).ok())
                 .is_some_and(|f| py_to_json(&f) == value);
             if !same {
                 m.insert(socket_key(s, &socks)?, value);
@@ -910,7 +922,9 @@ fn describe_node(py: Python<'_>, node_type: &str) -> OpResult {
                     " {}",
                     s.string("bl_idname")?.trim_start_matches("NodeSocket")
                 ));
-                if let Ok(v) = s.getattr("default_value") {
+                if let Some(attr) = socket_value_attr(s)
+                    && let Ok(v) = s.getattr(attr)
+                {
                     line.push_str(&format!(" = {}", fmt_value(&v)));
                 }
                 if !enabled(s) {

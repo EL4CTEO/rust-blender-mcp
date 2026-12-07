@@ -461,7 +461,17 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         select_only(py, &[])?;
         return Ok(Reply::text("Selection cleared."));
     }
-    let objs = lookup::objects(py, &a.objects)?;
+    let objs = if a.action == ObjectAction::Collection
+        && a.objects.is_empty()
+        && a.options
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("exclude"))
+    {
+        Vec::new()
+    } else {
+        lookup::objects(py, &a.objects)?
+    };
     match a.action {
         ObjectAction::Create => unreachable!(),
         ObjectAction::Transform => {
@@ -536,15 +546,83 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                 .collection
                 .as_deref()
                 .ok_or_else(|| invalid("collection: give the collection name"))?;
+            let mode = a
+                .options
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("move")
+                .to_lowercase();
             let coll = ensure_collection(py, name)?;
-            for o in &objs {
-                move_to_collection(o, &coll)?;
+            let cname = coll.string("name")?;
+            match mode.as_str() {
+                "move" => {
+                    for o in &objs {
+                        move_to_collection(o, &coll)?;
+                    }
+                    Ok(Reply::text(format!(
+                        "Moved {} object(s) into collection {cname}.",
+                        objs.len()
+                    )))
+                }
+                "link" => {
+                    let c_objs = coll.g("objects")?;
+                    let mut linked = 0usize;
+                    for o in &objs {
+                        if !c_objs.contains(o.string("name")?)? {
+                            c_objs.call_method1("link", (o,))?;
+                            linked += 1;
+                        }
+                    }
+                    Ok(Reply::text(format!(
+                        "Linked {linked} object(s) into collection {cname}."
+                    )))
+                }
+                "unlink" => {
+                    let c_objs = coll.g("objects")?;
+                    let mut unlinked = 0usize;
+                    for o in &objs {
+                        if c_objs.contains(o.string("name")?)? {
+                            c_objs.call_method1("unlink", (o,))?;
+                            unlinked += 1;
+                        }
+                    }
+                    Ok(Reply::text(format!(
+                        "Unlinked {unlinked} object(s) from collection {cname}."
+                    )))
+                }
+                "exclude" => {
+                    let exclude = a
+                        .options
+                        .get("exclude")
+                        .and_then(|v| v.as_bool())
+                        .ok_or_else(|| {
+                            invalid("collection mode='exclude' needs options.exclude (true/false)")
+                        })?;
+                    let locals = pyo3::types::PyDict::new(py);
+                    locals.set_item("vl", bpy(py)?.path("context.view_layer.layer_collection")?)?;
+                    locals.set_item("target", &cname)?;
+                    locals.set_item("val", exclude)?;
+                    let found: bool = py
+                        .eval(
+                            c"(lambda find: (lambda lc: (setattr(lc, 'exclude', val), True)[1] if lc else False)(find(vl)))((lambda f: (lambda n: n if n.collection.name == target else next((r for c in n.children if (r := f(f)(c))), None)))(lambda f: (lambda n: n if n.collection.name == target else next((r for c in n.children if (r := f(f)(c))), None))))",
+                            Some(&locals),
+                            None,
+                        )?
+                        .extract()?;
+                    if !found {
+                        return Err(invalid(format!(
+                            "collection '{cname}' is not in the active view layer"
+                        )));
+                    }
+                    Ok(Reply::text(format!(
+                        "{} collection {cname} in the active view layer.",
+                        if exclude { "Excluded" } else { "Included" }
+                    )))
+                }
+                other => Err(invalid(format!(
+                    "unknown collection mode '{other}' (move, link, unlink, exclude)"
+                ))),
             }
-            Ok(Reply::text(format!(
-                "Moved {} object(s) into collection {}.",
-                objs.len(),
-                coll.string("name")?
-            )))
         }
         ObjectAction::Select => {
             select_only(py, &objs)?;
@@ -555,18 +633,68 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             )))
         }
         ObjectAction::Visibility => {
-            let visible = a
-                .visible
-                .ok_or_else(|| invalid("visibility needs visible=true or false"))?;
+            let vp = a
+                .options
+                .get("viewport")
+                .and_then(|v| v.as_bool())
+                .or(a.visible);
+            let ren = a
+                .options
+                .get("render")
+                .and_then(|v| v.as_bool())
+                .or(a.visible);
+            let ray_keys = [
+                ("camera", "visible_camera"),
+                ("shadow", "visible_shadow"),
+                ("diffuse", "visible_diffuse"),
+                ("glossy", "visible_glossy"),
+                ("transmission", "visible_transmission"),
+                ("volume_scatter", "visible_volume_scatter"),
+            ];
+            let ray_ops: Vec<(&str, bool)> = ray_keys
+                .iter()
+                .filter_map(|(k, attr)| {
+                    a.options
+                        .get(*k)
+                        .and_then(|v| v.as_bool())
+                        .map(|b| (*attr, b))
+                })
+                .collect();
+            if vp.is_none() && ren.is_none() && ray_ops.is_empty() {
+                return Err(invalid(
+                    "visibility needs visible=true/false or options (viewport, render, camera, shadow, diffuse, glossy, transmission, volume_scatter)",
+                ));
+            }
             for o in &objs {
-                o.setattr("hide_viewport", !visible)?;
-                o.setattr("hide_render", !visible)?;
-                let _ = o.call_method1("hide_set", (!visible,));
+                if let Some(v) = vp {
+                    o.setattr("hide_viewport", !v)?;
+                    let _ = o.call_method1("hide_set", (!v,));
+                }
+                if let Some(r) = ren {
+                    o.setattr("hide_render", !r)?;
+                }
+                for &(attr, val) in &ray_ops {
+                    if o.hasattr(attr)? {
+                        o.setattr(attr, val)?;
+                    }
+                }
+            }
+            let mut changed = Vec::new();
+            if let Some(v) = vp {
+                changed.push(format!("viewport={}", if v { "on" } else { "off" }));
+            }
+            if let Some(r) = ren {
+                changed.push(format!("render={}", if r { "on" } else { "off" }));
+            }
+            for (k, attr) in ray_keys {
+                if let Some((_, val)) = ray_ops.iter().find(|(a_name, _)| a_name == &attr) {
+                    changed.push(format!("{k}={}", if *val { "on" } else { "off" }));
+                }
             }
             Ok(Reply::text(format!(
-                "{} {} object(s) in viewport and render.",
-                if visible { "Showing" } else { "Hid" },
-                objs.len()
+                "Updated visibility on {} object(s): {}.",
+                objs.len(),
+                changed.join(", ")
             )))
         }
         ObjectAction::Rename => {

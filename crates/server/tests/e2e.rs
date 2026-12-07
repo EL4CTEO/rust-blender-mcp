@@ -646,3 +646,69 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn scene_material_filter_object_visibility_collection_modes_and_separate() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    mcp.ok(
+        "material",
+        json!({"name": "FilterMat", "base_color": [0.2, 0.7, 0.3], "objects": ["Cube"]}),
+    );
+    let filtered = mcp.ok("scene", json!({"material": "Filter*"}));
+    assert!(
+        filtered.text.contains("objects 1-1 of 1:") && filtered.text.contains("Cube  MESH"),
+        "{}",
+        filtered.text
+    );
+
+    // Independent viewport/render/ray visibility
+    let vis = mcp.ok(
+        "object",
+        json!({"action": "visibility", "objects": ["Cube"], "options": {"viewport": true, "render": false, "camera": false}}),
+    );
+    assert!(
+        vis.text.contains("viewport=on")
+            && vis.text.contains("render=off")
+            && vis.text.contains("camera=off"),
+        "{}",
+        vis.text
+    );
+
+    // Collection link, unlink, exclude
+    let linked = mcp.ok(
+        "object",
+        json!({"action": "collection", "objects": ["Cube"], "collection": "ExtraColl", "options": {"mode": "link"}}),
+    );
+    assert!(linked.text.contains("Linked 1"), "{}", linked.text);
+    let excl = mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "ExtraColl", "options": {"mode": "exclude", "exclude": true}}),
+    );
+    assert!(
+        excl.text.contains("Excluded collection ExtraColl"),
+        "{}",
+        excl.text
+    );
+
+    // Separate loose islands into separate objects
+    mcp.ok(
+        "mesh_set",
+        json!({
+            "object": "SplitMe",
+            "verts": [[0,0,0],[1,0,0],[0,1,0], [4,0,0],[5,0,0],[4,1,0]],
+            "faces": [[0,1,2], [3,4,5]]
+        }),
+    );
+    let sep = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["SplitMe"], "op": "separate_loose"}),
+    );
+    assert!(sep.text.contains("SeparateLoose"), "{}", sep.text);
+    let after = mcp.ok("scene", json!({"name": "SplitMe*"}));
+    assert!(after.text.contains("objects 1-2 of 2"), "{}", after.text);
+
+    mcp.ok("session", json!({"action": "close"}));
+}

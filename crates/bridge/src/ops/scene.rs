@@ -278,6 +278,24 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         if a.selected && !selected.contains(&name) {
             continue;
         }
+        if let Some(pat) = &a.material {
+            let has_mat = o
+                .g("material_slots")
+                .and_then(|s| s.each())
+                .map(|slots| {
+                    slots.iter().any(|s| {
+                        s.opt("material")
+                            .ok()
+                            .flatten()
+                            .and_then(|m| m.string("name").ok())
+                            .is_some_and(|mn| glob(pat, &mn))
+                    })
+                })
+                .unwrap_or(false);
+            if !has_mat {
+                continue;
+            }
+        }
         rows.push((name, o));
     }
     rows.sort_by(|x, y| x.0.cmp(&y.0));

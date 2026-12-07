@@ -129,6 +129,9 @@ pub struct SceneArgs {
     /// Only objects whose name matches this glob (case-insensitive), e.g. "Wall*".
     #[serde(default)]
     pub name: Option<String>,
+    /// Only objects assigned a material matching this glob (case-insensitive).
+    #[serde(default)]
+    pub material: Option<String>,
     /// Only these object types, e.g. ["MESH", "LIGHT"].
     #[serde(default)]
     pub types: Vec<String>,
@@ -756,6 +759,10 @@ pub enum MeshEditOp {
     /// Mirror one half onto the other: mode "+X to -X" style direction
     /// (POSITIVE_X, NEGATIVE_X, POSITIVE_Y, ...), default POSITIVE_X.
     Symmetrize,
+    /// Split disconnected mesh islands into separate objects.
+    SeparateLoose,
+    /// Split faces into separate objects grouped by material slot.
+    SeparateMaterial,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
