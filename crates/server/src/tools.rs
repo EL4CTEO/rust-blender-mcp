@@ -328,7 +328,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Validate meshes and report concrete problems with counts: non-manifold and boundary edges, flipped normals, zero-area faces, duplicate and loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness and volume. Pick the profile for the destination: general, game or print. Run it before exporting.",
+        description = "Validate meshes or the whole scene and report concrete problems with counts: non-manifold and boundary edges, flipped normals, zero-area faces, duplicate and loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness and volume. Pick the profile: general, game, print, or scene (missing textures/libraries, wrong color spaces, empty material slots, viewport-vs-render visibility mismatches, orphans).",
         annotations(read_only_hint = true)
     )]
     async fn check(

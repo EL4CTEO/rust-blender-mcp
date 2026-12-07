@@ -328,6 +328,9 @@ pub enum CheckProfile {
     Game,
     /// 3D printing: watertight, consistent normals, volume, size in mm.
     Print,
+    /// Scene-wide health audit: missing images/libraries, texture color spaces,
+    /// empty material slots, viewport-vs-render visibility mismatches, and orphans.
+    Scene,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

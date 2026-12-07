@@ -10,6 +10,7 @@ use crate::rna::floats;
 use bmcp_geom::analyze;
 use bmcp_proto::{CheckArgs, CheckProfile, Reply};
 use pyo3::prelude::*;
+use std::path::Path;
 
 const GAME_TRIS: usize = 100_000;
 
@@ -30,7 +31,223 @@ fn targets<'py>(py: Python<'py>, names: &[String]) -> Result<Vec<Obj<'py>>, OpEr
     Ok(visible)
 }
 
+fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
+    let bpy = bpy(py)?;
+    let data = bpy.g("data")?;
+    let abspath_fn = bpy.path("path.abspath")?;
+    let objects = if a.objects.is_empty() {
+        bpy.path("context.scene.objects")?.each()?
+    } else {
+        lookup::objects(py, &a.objects)?
+    };
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut info = Vec::new();
+
+    // 1. Missing external images & broken linked libraries
+    for img in data.g("images")?.each()? {
+        let source = img.string("source").unwrap_or_default();
+        if matches!(source.as_str(), "GENERATED" | "VIEWER") || !img.g("packed_file")?.is_none() {
+            continue;
+        }
+        let raw = img.string("filepath").unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let abs: String = abspath_fn.call1((&raw,))?.extract().unwrap_or(raw.clone());
+        if !Path::new(&abs).is_file() {
+            errors.push(format!("missing image '{}': {raw}", img.string("name")?));
+        }
+    }
+    for lib in data.g("libraries")?.each()? {
+        let raw = lib.string("filepath").unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let abs: String = abspath_fn.call1((&raw,))?.extract().unwrap_or(raw.clone());
+        if !Path::new(&abs).is_file() {
+            errors.push(format!("missing library '{}': {raw}", lib.string("name")?));
+        }
+    }
+
+    // 2. Materials: missing output node and sRGB data maps
+    let non_color_targets = [
+        "normal",
+        "roughness",
+        "metallic",
+        "metalness",
+        "height",
+        "displacement",
+        "bump",
+        "alpha",
+        "opacity",
+        "ao",
+    ];
+    for mat in data.g("materials")?.each()? {
+        if mat.i("users").unwrap_or(0) == 0 {
+            continue;
+        }
+        let mat_name = mat.string("name")?;
+        if !mat.b("use_nodes").unwrap_or(false) {
+            continue;
+        }
+        let Ok(tree) = mat.g("node_tree") else {
+            continue;
+        };
+        if tree.is_none() {
+            continue;
+        }
+        let nodes = tree.g("nodes")?.each()?;
+        let has_output = nodes.iter().any(|n| {
+            let t = n.string("type").unwrap_or_default();
+            let id = n.string("bl_idname").unwrap_or_default();
+            t == "OUTPUT_MATERIAL" || id.contains("OutputMaterial")
+        });
+        if !has_output {
+            warnings.push(format!("material '{mat_name}' has no output node"));
+        }
+        for link in tree.g("links")?.each()? {
+            let Ok(from_node) = link.g("from_node") else {
+                continue;
+            };
+            if from_node.string("type").unwrap_or_default() != "TEX_IMAGE" {
+                continue;
+            }
+            let Ok(img) = from_node.g("image") else {
+                continue;
+            };
+            if img.is_none() {
+                continue;
+            }
+            let to_name = link
+                .g("to_socket")
+                .and_then(|s| s.string("name"))
+                .unwrap_or_default()
+                .to_lowercase();
+            let to_node_type = link
+                .g("to_node")
+                .and_then(|n| n.string("type"))
+                .unwrap_or_default();
+            let is_data = to_node_type == "NORMAL_MAP"
+                || to_node_type == "BUMP"
+                || to_node_type == "DISPLACEMENT"
+                || non_color_targets.iter().any(|k| to_name.contains(k));
+            if is_data {
+                let cs = img
+                    .path("colorspace_settings.name")
+                    .and_then(|v| v.extract::<String>())
+                    .unwrap_or_default();
+                if cs.eq_ignore_ascii_case("sRGB") {
+                    warnings.push(format!(
+                        "material '{mat_name}': data image '{}' linked to '{to_name}' uses sRGB (expected Non-Color)",
+                        img.string("name")?
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Per-object checks: empty material slots, viewport-vs-render mismatch, negative scale
+    let mut vis_mismatch = Vec::new();
+    let mut empty_slots = Vec::new();
+    let mut neg_scale = Vec::new();
+    for obj in &objects {
+        let name = obj.string("name")?;
+        let hide_vp = obj.b("hide_viewport").unwrap_or(false)
+            || obj
+                .call_method0("hide_get")
+                .and_then(|v| v.is_truthy())
+                .unwrap_or(false);
+        let hide_ren = obj.b("hide_render").unwrap_or(false);
+        if hide_vp != hide_ren {
+            vis_mismatch.push(format!(
+                "{name} (viewport={}, render={})",
+                if hide_vp { "hidden" } else { "visible" },
+                if hide_ren { "hidden" } else { "visible" }
+            ));
+        }
+        if let Ok(slots) = obj.g("material_slots") {
+            let empties = slots
+                .each()?
+                .iter()
+                .filter(|s| s.g("material").map(|m| m.is_none()).unwrap_or(false))
+                .count();
+            if empties > 0 {
+                empty_slots.push(format!("{name} ({empties} empty slot(s))"));
+            }
+        }
+        if let Ok(m) = obj.g("matrix_world")?.extract::<Vec<Vec<f64>>>() {
+            let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+            if det < 0.0 {
+                neg_scale.push(name);
+            }
+        }
+    }
+    if !empty_slots.is_empty() {
+        warnings.push(format!("empty material slots: {}", empty_slots.join(", ")));
+    }
+    if !vis_mismatch.is_empty() {
+        warnings.push(format!(
+            "viewport/render visibility mismatch ({}): {}",
+            vis_mismatch.len(),
+            vis_mismatch
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !neg_scale.is_empty() {
+        warnings.push(format!("negative scale: {}", neg_scale.join(", ")));
+    }
+
+    // 4. Orphan summary
+    let mut orphan_parts = Vec::new();
+    for kind in ["meshes", "materials", "images", "node_groups", "actions"] {
+        if let Ok(coll) = data.g(kind) {
+            let n = coll
+                .each()?
+                .iter()
+                .filter(|item| item.i("users").unwrap_or(1) == 0)
+                .count();
+            if n > 0 {
+                orphan_parts.push(format!("{n} {kind}"));
+            }
+        }
+    }
+    if !orphan_parts.is_empty() {
+        info.push(format!("orphan datablocks: {}", orphan_parts.join(", ")));
+    }
+
+    let mut out = format!("Scene audit ({} object(s)):\n", objects.len());
+    for e in &errors {
+        out.push_str(&format!("  ERROR {e}\n"));
+    }
+    for w in &warnings {
+        out.push_str(&format!("  WARN  {w}\n"));
+    }
+    for i in &info {
+        out.push_str(&format!("  info  {i}\n"));
+    }
+    if errors.is_empty() && warnings.is_empty() {
+        out.push_str("  ok\n");
+    }
+    out.push_str(&format!(
+        "Total: {} error(s), {} warning(s). Profile Scene.\n",
+        errors.len(),
+        warnings.len()
+    ));
+    Ok(Reply::text(out))
+}
+
 pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
+    if a.profile == CheckProfile::Scene {
+        return audit_scene(py, a);
+    }
     let objects = targets(py, &a.objects)?;
     if objects.is_empty() {
         return Ok(Reply::text("No mesh objects to check."));

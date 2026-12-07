@@ -646,3 +646,52 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_scene_profile_detects_missing_textures_and_visibility_mismatch() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+img = D.images.new('MissingNorm', 2, 2)
+img.source = 'FILE'
+img.filepath = '/nonexistent/missing_norm.png'
+img.colorspace_settings.name = 'sRGB'
+mat = D.materials.new('AuditMat')
+mat.use_nodes = True
+nt = mat.node_tree
+tex = nt.nodes.new('ShaderNodeTexImage')
+tex.image = img
+bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+nt.links.new(tex.outputs['Color'], bsdf.inputs['Roughness'])
+cube = D.objects['Cube']
+cube.data.materials.clear()
+cube.data.materials.append(mat)
+cube.data.materials.append(None)
+cube.hide_render = True
+"#}),
+    );
+
+    let report = mcp.ok("check", json!({"profile": "scene"}));
+    assert!(
+        report.text.contains("missing image 'MissingNorm'"),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("uses sRGB"), "{}", report.text);
+    assert!(
+        report.text.contains("empty material slots"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("viewport/render visibility mismatch"),
+        "{}",
+        report.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+}
