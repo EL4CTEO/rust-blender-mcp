@@ -175,8 +175,32 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
+/// Runs one operation (JSON, as the protocol carries it) without serving,
+/// for a background job's worker Blender, and returns the outcome as JSON:
+/// {"ok": true, "text", "data"} or {"ok": false, "code", "message"}.
+#[pyfunction]
+fn run_once(py: Python<'_>, op_json: &str) -> PyResult<String> {
+    let outcome = match serde_json::from_str::<bmcp_proto::Op>(op_json) {
+        Ok(op) => ops::run_standalone(py, &op).map_err(|e| e.into_failure(py)),
+        Err(e) => Err(bmcp_proto::Failure::new(
+            bmcp_proto::FailKind::Invalid,
+            format!("cannot read the operation: {e}"),
+        )),
+    };
+    let value = match outcome {
+        Ok(reply) => serde_json::json!({"ok": true, "text": reply.text, "data": reply.data}),
+        Err(f) => serde_json::json!({
+            "ok": false,
+            "code": f.error_code().as_str(),
+            "message": f.message,
+        }),
+    };
+    Ok(value.to_string())
+}
+
 #[pymodule]
 fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(run_once, m)?)?;
     m.add_function(wrap_pyfunction!(start, m)?)?;
     m.add_function(wrap_pyfunction!(stop, m)?)?;
     m.add_function(wrap_pyfunction!(tick, m)?)?;

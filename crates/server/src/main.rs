@@ -1,5 +1,7 @@
+mod artifacts;
 mod assets;
 mod client;
+mod idempotency;
 mod images;
 mod jobs;
 mod order;
@@ -7,6 +9,7 @@ mod review;
 mod schema;
 mod sessions;
 mod setup;
+mod sha256;
 mod tools;
 
 use anyhow::Context;

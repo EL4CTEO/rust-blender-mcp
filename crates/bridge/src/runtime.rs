@@ -3,7 +3,7 @@
 
 use crate::ops;
 use crate::transport::{Job, JobKey, Shared};
-use bmcp_proto::{BridgeMsg, FailKind, Failure, Op};
+use bmcp_proto::{BridgeMsg, DeferredArgs, ErrorCode, FailKind, Failure, FileArgs, Op, Reply};
 use crossbeam_channel::Receiver;
 use pyo3::prelude::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -176,10 +176,21 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
             )
             .into()))
         } else {
-            crate::prof::begin(job.queued.elapsed().as_secs_f64() * 1000.0);
-            let outcome = catch_unwind(AssertUnwindSafe(|| ops::dispatch(py, &job)));
+            let queued_ms = job.queued.elapsed().as_secs_f64() * 1000.0;
+            crate::prof::begin(queued_ms);
+            let started = Instant::now();
+            let what = if matches!(job.op, Op::Batch(_)) {
+                "the batch"
+            } else {
+                "this call"
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                ops::util::check_guard(py, &job.op, what)?;
+                ops::dispatch(py, &job)
+            }));
             crate::prof::mark("rest");
             let timing = crate::prof::finish();
+            let run_ms = started.elapsed().as_secs_f64() * 1000.0;
             outcome.map(|r| {
                 r.map(|mut reply| {
                     if let Some(t) = timing {
@@ -187,6 +198,11 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
                     }
                     if let Some(serde_json::Value::Object(data)) = &mut reply.data {
                         data.entry("revision").or_insert(revision().into());
+                        let ms = |v: f64| (v * 100.0).round() / 100.0;
+                        data.entry("timings_ms").or_insert(serde_json::json!({
+                            "queue": ms(queued_ms),
+                            "run": ms(run_ms),
+                        }));
                     }
                     reply
                 })
@@ -234,7 +250,9 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
         return None;
     }
     let start = Instant::now();
-    let mut ran = false;
+    // Work deferred by the previous tick runs first, after Blender had one
+    // turn of its event loop and the caller its reply.
+    let mut ran = run_deferred(py);
     let mut next = rx.try_recv().ok();
     while let Some(job) = next.take() {
         run_job(py, &shared, job);
@@ -271,7 +289,10 @@ pub fn serve_forever(py: Python<'_>, exit_when_orphaned: bool) -> PyResult<()> {
         }
         let job = py.detach(|| rx.recv_timeout(Duration::from_millis(200)));
         match job {
-            Ok(job) => run_job(py, &shared, job),
+            Ok(job) => {
+                run_job(py, &shared, job);
+                run_deferred(py);
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 py.check_signals()?;
                 if exit_when_orphaned && shared.connections.load(Ordering::SeqCst) == 0 {
@@ -288,4 +309,160 @@ pub fn serve_forever(py: Python<'_>, exit_when_orphaned: bool) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+/// Work a call accepted and left for the next tick, so that the call itself
+/// returns at once (a background save_copy of a large scene).
+struct DeferredWork {
+    id: String,
+    args: FileArgs,
+}
+
+enum DeferredState {
+    Pending,
+    Running,
+    Done(Box<Result<Reply, Failure>>),
+}
+
+static DEFERRED_QUEUE: Mutex<Vec<DeferredWork>> = Mutex::new(Vec::new());
+static DEFERRED: Mutex<Vec<(String, DeferredState)>> = Mutex::new(Vec::new());
+static NEXT_DEFERRED: AtomicU64 = AtomicU64::new(1);
+/// Finished results kept for a server that has not fetched them yet.
+const DEFERRED_KEPT: usize = 64;
+
+/// Queues a file save for the next tick and returns its id.
+pub fn defer_save(args: FileArgs) -> String {
+    let id = format!(
+        "save-{}-{}",
+        std::process::id(),
+        NEXT_DEFERRED.fetch_add(1, Ordering::SeqCst)
+    );
+    lock(&DEFERRED).push((id.clone(), DeferredState::Pending));
+    lock(&DEFERRED_QUEUE).push(DeferredWork {
+        id: id.clone(),
+        args,
+    });
+    id
+}
+
+fn set_deferred(id: &str, state: DeferredState) {
+    let mut all = lock(&DEFERRED);
+    if let Some(slot) = all.iter_mut().find(|(i, _)| i == id) {
+        slot.1 = state;
+    }
+    // Forget the oldest finished results nobody fetched.
+    while all.len() > DEFERRED_KEPT {
+        match all
+            .iter()
+            .position(|(_, s)| matches!(s, DeferredState::Done(_)))
+        {
+            Some(i) => {
+                all.remove(i);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Runs the deferred work queued so far. True when something ran.
+pub fn run_deferred(py: Python<'_>) -> bool {
+    let work: Vec<DeferredWork> = std::mem::take(&mut *lock(&DEFERRED_QUEUE));
+    let ran = !work.is_empty();
+    for w in work {
+        set_deferred(&w.id, DeferredState::Running);
+        let started = Instant::now();
+        let source_revision = revision();
+        let outcome = catch_unwind(AssertUnwindSafe(|| ops::io::file(py, &w.args)));
+        clear_interrupt(py);
+        let result = match outcome {
+            Ok(Ok(mut reply)) => {
+                let data = reply.data.get_or_insert_with(|| serde_json::json!({}));
+                if let serde_json::Value::Object(data) = data {
+                    data.insert("source_revision".into(), source_revision.into());
+                    data.insert(
+                        "seconds".into(),
+                        ((started.elapsed().as_secs_f64() * 100.0).round() / 100.0).into(),
+                    );
+                }
+                Ok(reply)
+            }
+            Ok(Err(e)) => Err(e.into_failure(py)),
+            Err(_) => Err(Failure::new(
+                FailKind::Internal,
+                "bridge bug: the deferred save panicked",
+            )),
+        };
+        set_deferred(&w.id, DeferredState::Done(Box::new(result)));
+    }
+    ran
+}
+
+/// The state of deferred work; a finished result is handed over once.
+/// cancel withdraws work that has not started.
+pub fn deferred_status(a: &DeferredArgs) -> Result<Reply, crate::error::OpErr> {
+    let mut all = lock(&DEFERRED);
+    let Some(index) = all.iter().position(|(i, _)| *i == a.id) else {
+        return Err(crate::error::not_found(format!(
+            "unknown deferred work '{}' (results are handed over once)",
+            a.id
+        )));
+    };
+    let state = match &all[index].1 {
+        DeferredState::Pending if a.cancel => {
+            lock(&DEFERRED_QUEUE).retain(|w| w.id != a.id);
+            all.remove(index);
+            return Ok(Reply {
+                text: format!("Withdrew {} before it started.", a.id),
+                data: Some(serde_json::json!({"id": a.id, "state": "cancelled"})),
+                blobs: Vec::new(),
+            });
+        }
+        DeferredState::Pending => "pending",
+        DeferredState::Running => "running",
+        DeferredState::Done(_) => "done",
+    };
+    if state != "done" {
+        return Ok(Reply {
+            text: format!("{} is {state}.", a.id),
+            data: Some(serde_json::json!({"id": a.id, "state": state})),
+            blobs: Vec::new(),
+        });
+    }
+    let (_, DeferredState::Done(result)) = all.remove(index) else {
+        unreachable!("checked above");
+    };
+    Ok(match *result {
+        Ok(reply) => Reply {
+            data: Some(serde_json::json!({
+                "id": a.id,
+                "state": "succeeded",
+                "text": reply.text,
+                "result": reply.data,
+            })),
+            text: reply.text,
+            blobs: Vec::new(),
+        },
+        Err(f) => Reply {
+            text: f.message.clone(),
+            data: Some(serde_json::json!({
+                "id": a.id,
+                "state": "failed",
+                "error": {"code": f.error_code().as_str(), "message": f.message},
+            })),
+            blobs: Vec::new(),
+        },
+    })
+}
+
+/// True while a deferred save to this path waits for its tick. (One that
+/// runs holds the main thread, so no call can ask meanwhile.)
+pub fn deferred_save_pending(path: &str) -> bool {
+    lock(&DEFERRED_QUEUE)
+        .iter()
+        .any(|w| w.args.path.as_deref() == Some(path))
+}
+
+/// A refusal for work that cannot be deferred right now.
+pub fn busy(message: impl Into<String>) -> crate::error::OpErr {
+    crate::error::OpErr::Fail(Failure::new(FailKind::Invalid, message).with_code(ErrorCode::Busy))
 }

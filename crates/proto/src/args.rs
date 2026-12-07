@@ -36,6 +36,8 @@ pub enum Op {
     Stage(StageArgs),
     Measure(MeasureArgs),
     Batch(BatchArgs),
+    /// Internal: the state of work the bridge deferred to a later tick.
+    Deferred(DeferredArgs),
 }
 
 impl Op {
@@ -63,13 +65,43 @@ impl Op {
             Op::Stage(_) => "stage",
             Op::Measure(_) => "measure",
             Op::Batch(_) => "batch",
+            Op::Deferred(_) => "deferred",
         }
+    }
+
+    /// The preconditions of a call that can change the scene.
+    pub fn guard(&self) -> Option<&Guard> {
+        Some(match self {
+            Op::Exec(a) => &a.guard,
+            Op::Scene(a) => &a.guard,
+            Op::Render(a) => &a.guard,
+            Op::Nodes(a) => &a.guard,
+            Op::File(a) => &a.guard,
+            Op::Undo(a) => &a.guard,
+            Op::Object(a) => &a.guard,
+            Op::Set(a) => &a.guard,
+            Op::Modifier(a) => &a.guard,
+            Op::Material(a) => &a.guard,
+            Op::MeshEdit(a) => &a.guard,
+            Op::Uv(a) => &a.guard,
+            Op::Bake(a) => &a.guard,
+            Op::Animate(a) => &a.guard,
+            Op::Stage(a) => &a.guard,
+            Op::Batch(a) => &a.guard,
+            Op::Ping
+            | Op::Shutdown
+            | Op::Inspect(_)
+            | Op::Look(_)
+            | Op::Asset(_)
+            | Op::Measure(_)
+            | Op::Deferred(_) => return None,
+        })
     }
 
     /// True when the operation can change the scene or write to disk.
     pub fn mutates(&self) -> bool {
         match self {
-            Op::Ping | Op::Shutdown | Op::Inspect(_) | Op::Look(_) => false,
+            Op::Ping | Op::Shutdown | Op::Inspect(_) | Op::Look(_) | Op::Deferred(_) => false,
             Op::Scene(a) => !is_list(&a.view_layer_action),
             Op::Measure(_) => false,
             Op::Material(a) => match a.action {
@@ -126,6 +158,28 @@ fn is_list(action: &Option<String>) -> bool {
         .is_none_or(|a| a.trim().eq_ignore_ascii_case("list"))
 }
 
+/// Preconditions and retry safety, flattened into the arguments of every
+/// call that can change the scene (and undo). All optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Guard {
+    /// Run only while the scene revision is still this (else REVISION_CONFLICT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Retry key: repeating it with the same arguments returns the first reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Run only if objects (or the target) resolve to exactly this many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_count: Option<usize>,
+}
+
+impl Guard {
+    pub fn is_empty(&self) -> bool {
+        *self == Guard::default()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExecArgs {
@@ -146,6 +200,8 @@ pub struct ExecArgs {
     /// Maximum characters of output returned (default 8000).
     #[serde(default)]
     pub max_output: Option<usize>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -196,6 +252,8 @@ pub struct SceneArgs {
     /// List the evaluated instances instead of objects, paged (limit at most 1000).
     #[serde(default)]
     pub instances: bool,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +617,8 @@ pub struct RenderArgs {
     /// image: a pass PNG instead of the beauty.
     #[serde(default)]
     pub pass: Option<String>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
@@ -654,6 +714,12 @@ pub struct CheckArgs {
     /// For heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// Most findings listed (default all).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Findings to skip, for paging.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +811,17 @@ pub struct NodesArgs {
     /// For describe and search.
     #[serde(default)]
     pub query: Option<String>,
+    /// For get: one line per node (name, type, label, links).
+    #[serde(default)]
+    pub summary: bool,
+    /// For get: most nodes returned (default all).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For get: nodes to skip, for paging.
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,6 +1034,11 @@ pub struct FileArgs {
     /// For dedupe: meshes, images, materials (default all).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// For save_copy, export and validate: run as a job, return its job_id.
+    #[serde(default)]
+    pub background: bool,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 impl FileArgs {
@@ -996,6 +1078,8 @@ pub struct UndoArgs {
     /// Number of steps (default 1).
     #[serde(default)]
     pub steps: Option<u32>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 /// Internal: asks the bridge to bring a downloaded asset into the scene.
@@ -1009,6 +1093,17 @@ pub struct AssetArgs {
     /// For textures: object to assign the new material to.
     #[serde(default)]
     pub object: Option<String>,
+}
+
+/// Internal: asks for the outcome of work the bridge deferred to a later
+/// tick (a background save_copy), or withdraws it while it waits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeferredArgs {
+    /// The id the bridge gave when it accepted the work.
+    pub id: String,
+    /// Withdraw the work if it has not started.
+    #[serde(default)]
+    pub cancel: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1180,6 +1275,8 @@ pub struct ObjectArgs {
     /// For delete: delete the children too.
     #[serde(default)]
     pub include_children: bool,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1192,6 +1289,8 @@ pub struct SetArgs {
     /// nested structs ("cycles.samples", "render.fps"). Datablocks are given
     /// by name, angles in radians.
     pub values: Map<String, Value>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1243,6 +1342,8 @@ pub struct ModifierArgs {
     /// For add and set: use the modifier in renders.
     #[serde(default)]
     pub render: Option<bool>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1363,6 +1464,8 @@ pub struct MaterialArgs {
     /// For reload: also images with unsaved edits.
     #[serde(default)]
     pub discard_changes: bool,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1538,6 +1641,8 @@ pub struct MeshEditArgs {
     /// For set_geometry: location of a new object.
     #[serde(default)]
     pub location: Option<[f32; 3]>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 impl MeshEditArgs {
@@ -1635,6 +1740,8 @@ pub struct UvArgs {
     /// For align and audit: direction as an edge [v0, v1] of one mesh.
     #[serde(default)]
     pub edge: Option<[usize; 2]>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1679,6 +1786,11 @@ pub struct BakeArgs {
     /// Longer side of the image returned to you (default 768, 0 = none).
     #[serde(default)]
     pub preview_size: Option<u32>,
+    /// Bake to output in a worker from a snapshot; returns a job_id.
+    #[serde(default)]
+    pub background: bool,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1800,6 +1912,8 @@ pub struct AnimateArgs {
     pub curve: Option<String>,
     #[serde(default)]
     pub lens: Option<f64>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1881,6 +1995,8 @@ pub struct StageArgs {
     /// Name of the viewpoint to save, load or delete.
     #[serde(default)]
     pub viewpoint: Option<String>,
+    #[serde(flatten)]
+    pub guard: Guard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2000,6 +2116,12 @@ pub struct MeasureArgs {
     /// For check heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// For check: most findings listed (default all).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For check: findings to skip, for paging.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 impl MeasureArgs {
@@ -2011,6 +2133,8 @@ impl MeasureArgs {
             max_tris: self.max_tris,
             top: self.top,
             max_subdiv: self.max_subdiv,
+            limit: self.limit,
+            offset: self.offset,
         }
     }
 }
@@ -2137,10 +2261,9 @@ fn yes() -> bool {
 pub struct BatchArgs {
     /// The calls to make, in order (1 to 200).
     pub steps: Vec<BatchStep>,
-    /// The scene revision the batch was planned against, as scene and file
-    /// info report it. If the scene has changed since, nothing runs.
-    #[serde(default)]
-    pub expected_revision: Option<u64>,
+    /// expected_revision: nothing runs if the scene changed since.
+    #[serde(flatten)]
+    pub guard: Guard,
     /// All or nothing (default true): the steps form one undo step, and if
     /// one fails every change is rolled back. With false each step is its own
     /// undo step and a failed step does not stop the ones after it. Files
@@ -2160,7 +2283,7 @@ impl Default for BatchArgs {
     fn default() -> Self {
         Self {
             steps: Vec::new(),
-            expected_revision: None,
+            guard: Guard::default(),
             atomic: true,
             dry_run: false,
             label: None,
@@ -2184,7 +2307,7 @@ mod tests {
     #[test]
     fn batch_defaults_to_atomic() {
         let a: BatchArgs = serde_json::from_value(json!({"steps": []})).unwrap();
-        assert!(a.atomic && !a.dry_run && a.expected_revision.is_none());
+        assert!(a.atomic && !a.dry_run && a.guard.expected_revision.is_none());
         assert!(BatchArgs::default().atomic);
     }
 
@@ -2365,6 +2488,126 @@ mod tests {
         assert!(ok(json!({"action": "settings"})));
         assert!(!ok(json!({"action": "run"})));
         assert!(!ok(json!({})));
+    }
+
+    /// Minimal arguments of every tool that takes a Guard, as an older
+    /// client sends them.
+    fn guarded_ops(extra: &Value) -> Vec<(&'static str, Op)> {
+        let with = |base: Value| {
+            let mut m = base.as_object().cloned().unwrap();
+            if let Some(e) = extra.as_object() {
+                m.extend(e.clone());
+            }
+            Value::Object(m)
+        };
+        let batchable = [
+            ("exec", json!({"code": "1"})),
+            ("scene", json!({})),
+            ("render", json!({"action": "configure"})),
+            ("nodes", json!({"action": "get", "target": "material:M"})),
+            ("file", json!({"action": "save"})),
+            ("object", json!({"action": "transform", "objects": ["A"]})),
+            ("set", json!({"target": "scene", "values": {}})),
+            ("modifier", json!({"objects": ["A"], "type": "BEVEL"})),
+            ("material", json!({"name": "M"})),
+            ("mesh_edit", json!({"op": "merge", "objects": ["A"]})),
+            ("uv", json!({"objects": ["A"]})),
+            ("animate", json!({"action": "range"})),
+            ("stage", json!({})),
+        ];
+        let mut ops: Vec<(&'static str, Op)> = batchable
+            .into_iter()
+            .map(|(name, args)| (name, step(name, with(args)).to_op().unwrap()))
+            .collect();
+        ops.push((
+            "undo",
+            Op::Undo(serde_json::from_value(with(json!({}))).unwrap()),
+        ));
+        ops.push((
+            "bake",
+            Op::Bake(serde_json::from_value(with(json!({"object": "A"}))).unwrap()),
+        ));
+        ops.push((
+            "batch",
+            Op::Batch(serde_json::from_value(with(json!({"steps": []}))).unwrap()),
+        ));
+        ops
+    }
+
+    #[test]
+    fn every_guarded_struct_parses_old_and_new_shapes() {
+        for (name, op) in guarded_ops(&json!({})) {
+            let guard = op.guard().unwrap_or_else(|| panic!("{name} has no guard"));
+            assert!(guard.is_empty(), "{name}");
+            // An empty guard adds nothing to what is sent.
+            let sent = serde_json::to_string(&op).unwrap();
+            for key in ["expected_revision", "request_id", "expect_count"] {
+                assert!(!sent.contains(key), "{name}: {sent}");
+            }
+        }
+        let extra = json!({"expected_revision": 7, "request_id": "r-1", "expect_count": 2});
+        for (name, op) in guarded_ops(&extra) {
+            let want = Guard {
+                expected_revision: Some(7),
+                request_id: Some("r-1".into()),
+                expect_count: Some(2),
+            };
+            assert_eq!(op.guard(), Some(&want), "{name}");
+            // Through the MessagePack wire and back.
+            let frame = crate::encode(&crate::ClientMsg::Request { id: 1, op }).unwrap();
+            let crate::ClientMsg::Request { op: back, .. } =
+                crate::read_frame(&mut &frame[..]).unwrap()
+            else {
+                panic!("{name}: wrong message");
+            };
+            assert_eq!(back.guard(), Some(&want), "{name} after the wire");
+            assert_eq!(back.name(), name, "{name}");
+        }
+        // Calls that only read take no guard.
+        for op in [
+            step("inspect", json!({"target": "scene"})).to_op().unwrap(),
+            step("measure", json!({})).to_op().unwrap(),
+            Op::Look(LookArgs::default()),
+            Op::Deferred(DeferredArgs::default()),
+        ] {
+            assert!(op.guard().is_none(), "{}", op.name());
+            assert!(!op.mutates() || matches!(op, Op::Deferred(_)));
+        }
+    }
+
+    #[test]
+    fn guarded_fields_survive_the_wire_next_to_bulk_and_typed_data() {
+        let op = step(
+            "mesh_edit",
+            json!({"op": "set_geometry", "objects": ["Q"], "verts": [[0, 0, 0], [1.5, 0, 0], [0, 1, 0]],
+                   "faces": [[0, 1, 2]], "location": [1, 2, 3], "expect_count": 1}),
+        )
+        .to_op()
+        .unwrap();
+        let frame = crate::encode(&crate::ClientMsg::Request { id: 2, op }).unwrap();
+        let crate::ClientMsg::Request {
+            op: Op::MeshEdit(m),
+            ..
+        } = crate::read_frame(&mut &frame[..]).unwrap()
+        else {
+            panic!("wrong message");
+        };
+        assert_eq!(m.op, MeshEditOp::SetGeometry);
+        assert_eq!(m.verts[1], [1.5, 0.0, 0.0]);
+        assert_eq!(m.faces, vec![vec![0, 1, 2]]);
+        assert_eq!(m.location, Some([1.0, 2.0, 3.0]));
+        assert_eq!(m.guard.expect_count, Some(1));
+        let b: BatchArgs =
+            serde_json::from_value(json!({"steps": [], "expected_revision": 3})).unwrap();
+        assert_eq!(b.guard.expected_revision, Some(3));
+        assert!(b.atomic);
+        let f: FileArgs =
+            serde_json::from_value(json!({"action": "save_copy", "path": "a.blend"})).unwrap();
+        assert!(!f.background && f.guard.is_empty());
+        let n: NodesArgs = serde_json::from_value(json!({"target": "material:M"})).unwrap();
+        assert!(!n.summary && n.limit.is_none() && n.offset == 0);
+        let m: MeasureArgs = serde_json::from_value(json!({"action": "check"})).unwrap();
+        assert_eq!((m.to_check().limit, m.to_check().offset), (None, 0));
     }
 
     #[test]

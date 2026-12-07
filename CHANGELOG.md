@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Job registry: render, export, bake, save and validate jobs are kept as JSON under the data directory, so `session action=jobs` still lists them after a restart (jobs a stopped server left running read `interrupted`). Each job has numbered events (`since_event`) and `progress {done, total, unit}`; `wait_ms` (at most 30000) waits for news. `render action=status|cancel|image` keep working on the same jobs.
+- `session`: `action=status` (whether Blender answers, running jobs and calls in flight), `jobs`, `cancel_job`, `resume_job` (runs a failed or interrupted render, export or bake again from its snapshot, skipping outputs that already check out) and `artifact`.
+- `background=true` on `file action=export` and `bake` (a worker Blender on a snapshot; the scene being edited is untouched), on `file action=validate` (reopens the file in a fresh Blender) and on `file action=save_copy` (written on Blender's next tick); each returns a `job_id` at once.
+- Artifacts: every file written through the server (renders, exports, bakes, saves) is recorded with kind, path, size, SHA-256, image size, scene revision and job; `session action=artifact verify=true` hashes and decodes it again.
+- Guards on every changing call, `undo` included: `expected_revision` and `expect_count` (objects after glob resolution) are checked in Blender before the call runs; `request_id` makes a retry with the same arguments return the first reply (kept 24 h on disk) and a changed payload fail with `IDEMPOTENCY_CONFLICT`.
+- Errors carry a typed `code` in their structured content (`NOT_FOUND`, `INVALID_ARGUMENT`, `REVISION_CONFLICT`, `COUNT_MISMATCH`, `BUSY`, `IDEMPOTENCY_CONFLICT`, `IO_ERROR`, `UNSUPPORTED`, ...) next to the text; replies report `timings_ms`.
+- `nodes action=get` takes `summary` (one line per node) and `limit`/`offset`; `measure action=check` pages its findings with `limit`/`offset`.
+- `file action=open|new` with `discard_changes=true` on a scene with unsaved changes first writes a recovery copy and reports its path.
+
+### Changed
+
+- `batch` takes `expected_revision` through the same guard as the other tools; plans that pass it keep working unchanged.
+
 ## 0.5.0
 
 ### Breaking

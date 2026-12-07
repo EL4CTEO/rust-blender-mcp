@@ -1218,7 +1218,7 @@ fn batch_atomic_transactions_dry_run_and_revisions() {
     assert_eq!(launched.data["headless"], true, "{}", launched.data);
     assert_eq!(
         launched.data["capabilities"],
-        json!(["batch", "revisions"]),
+        json!(["batch", "revisions", "guards", "deferred"]),
         "{}",
         launched.data
     );
@@ -6184,4 +6184,579 @@ len(D.objects)"}),
     );
     strict.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Polls a background job until it leaves "running", with long-polling waits.
+fn wait_job(mcp: &mut Mcp, job_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let st = mcp.ok(
+            "session",
+            json!({"action": "jobs", "job_id": job_id, "wait_ms": 5000}),
+        );
+        if st.data["state"] != "running" || Instant::now() > deadline {
+            return st.data;
+        }
+    }
+}
+
+fn revision(mcp: &mut Mcp) -> u64 {
+    mcp.ok("file", json!({"action": "info"})).data["revision"]
+        .as_u64()
+        .expect("file info reports the revision")
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn jobs_artifacts_idempotency_and_guards() {
+    let tag = format!(
+        "{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_jobs_{tag}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let status = mcp.ok("session", json!({"action": "status"}));
+    assert_eq!(status.data["ready"], true, "{}", status.text);
+    assert_eq!(status.data["busy"]["busy"], false, "{}", status.text);
+
+    // A repeated request_id creates one object and answers the same.
+    let rid = format!("create-{tag}");
+    let create = json!({"action": "create", "kind": "cube", "name": "Idem", "request_id": rid});
+    let first = mcp.ok("object", create.clone());
+    let again = mcp.ok("object", create.clone());
+    assert_eq!(first.text, again.text);
+    assert_eq!(again.data["replayed"], true, "{}", again.data);
+    let mut replay = again.data.clone();
+    replay.as_object_mut().unwrap().remove("replayed");
+    if first.data.is_null() {
+        assert_eq!(replay, json!({}));
+    } else {
+        assert_eq!(replay, first.data);
+    }
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert!(info.data["timings_ms"]["run"].is_number(), "{}", info.data);
+    assert!(
+        info.data["timings_ms"]["total"].is_number(),
+        "{}",
+        info.data
+    );
+    let count = |mcp: &mut Mcp, prefix: &str| {
+        mcp.ok(
+            "exec",
+            json!({"code": format!("'COUNT=%d' % len([o for o in D.objects if o.name.startswith('{prefix}')])"),
+                   "read_only": true}),
+        )
+        .text
+    };
+    assert!(
+        count(&mut mcp, "Idem").contains("COUNT=1"),
+        "one object only"
+    );
+    // The same id with another payload is refused and runs nothing.
+    let mut changed = create.clone();
+    changed["kind"] = json!("cone");
+    let conflict = mcp.call("object", changed);
+    assert!(conflict.error);
+    assert_eq!(
+        conflict.data["error"]["code"], "IDEMPOTENCY_CONFLICT",
+        "{}",
+        conflict.text
+    );
+    assert!(count(&mut mcp, "Idem").contains("COUNT=1"));
+
+    // A stale expected_revision refuses a transform and an undo, changing nothing.
+    let location = |mcp: &mut Mcp| {
+        mcp.ok(
+            "exec",
+            json!({"code": "tuple(round(v, 3) for v in D.objects['Idem'].location)", "read_only": true}),
+        )
+        .text
+    };
+    let r0 = revision(&mut mcp);
+    let before = location(&mut mcp);
+    let stale = mcp.call(
+        "object",
+        json!({"action": "transform", "objects": ["Idem"], "location": [5, 5, 5],
+               "expected_revision": r0 - 1}),
+    );
+    assert!(stale.error, "{}", stale.text);
+    assert_eq!(
+        stale.data["error"]["code"], "REVISION_CONFLICT",
+        "{}",
+        stale.text
+    );
+    assert!(
+        stale
+            .text
+            .contains(&format!("expected {}, current {r0}", r0 - 1))
+    );
+    assert_eq!(location(&mut mcp), before);
+    assert_eq!(revision(&mut mcp), r0);
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Idem"], "location": [1, 2, 3],
+               "expected_revision": r0}),
+    );
+    let r1 = revision(&mut mcp);
+    assert_eq!(r1, r0 + 1);
+    let moved = location(&mut mcp);
+    assert!(moved.contains("(1.0, 2.0, 3.0)"), "{moved}");
+    let stale_undo = mcp.call("undo", json!({"expected_revision": r0}));
+    assert_eq!(
+        stale_undo.data["error"]["code"], "REVISION_CONFLICT",
+        "{}",
+        stale_undo.text
+    );
+    assert_eq!(location(&mut mcp), moved, "the stale undo changed nothing");
+    assert_eq!(revision(&mut mcp), r1);
+
+    // expect_count is checked after the globs resolve.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "IdemTwo"}),
+    );
+    let wrong = mcp.call(
+        "object",
+        json!({"action": "transform", "objects": ["Idem*"], "relative": true,
+               "location": [0, 0, 1], "expect_count": 1}),
+    );
+    assert_eq!(
+        wrong.data["error"]["code"], "COUNT_MISMATCH",
+        "{}",
+        wrong.text
+    );
+    assert!(wrong.text.contains("resolve to 2"), "{}", wrong.text);
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Idem*"], "relative": true,
+               "location": [0, 0, 1], "expect_count": 2}),
+    );
+    let missing = mcp.call(
+        "object",
+        json!({"action": "transform", "objects": ["Nowhere"], "location": [0, 0, 0]}),
+    );
+    assert_eq!(
+        missing.data["error"]["code"], "NOT_FOUND",
+        "{}",
+        missing.text
+    );
+
+    // A background save_copy returns at once; the job writes, hashes and
+    // records the copy, and the artifact verifies.
+    let copy = dir.join("bg_copy.blend");
+    let started = mcp.ok(
+        "file",
+        json!({"action": "save_copy", "path": copy, "background": true}),
+    );
+    assert_eq!(started.data["kind"], "save", "{}", started.text);
+    let save_id = started.data["job_id"].as_str().unwrap().to_string();
+    let done = wait_job(&mut mcp, &save_id);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(
+        done["progress"],
+        json!({"done": 1, "total": 1, "unit": "files"})
+    );
+    assert!(copy.is_file());
+    let events = done["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["message"].as_str().unwrap().starts_with("succeeded")),
+        "{done}"
+    );
+    let last = done["last_event"].as_u64().unwrap();
+    let tail = mcp.ok(
+        "session",
+        json!({"action": "jobs", "job_id": save_id, "since_event": last - 1}),
+    );
+    assert_eq!(
+        tail.data["events"].as_array().unwrap().len(),
+        1,
+        "{}",
+        tail.text
+    );
+    let save_artifact = done["artifacts"][0].as_str().unwrap().to_string();
+    let verified = mcp.ok(
+        "session",
+        json!({"action": "artifact", "artifact_id": save_artifact, "verify": true}),
+    );
+    assert_eq!(verified.data["verified"], true, "{}", verified.text);
+    assert_eq!(verified.data["checks"]["decode"], true, "{}", verified.text);
+    assert_eq!(verified.data["kind"], "save");
+    assert_eq!(verified.data["job_id"], json!(save_id));
+    assert!(verified.data["source_revision"].is_u64());
+
+    // A background export runs in a worker from a snapshot.
+    let glb = dir.join("bg_export.glb");
+    let started = mcp.ok(
+        "file",
+        json!({"action": "export", "path": glb, "objects": ["Idem*"], "background": true,
+               "expect_count": 2}),
+    );
+    let export_id = started.data["job_id"].as_str().unwrap().to_string();
+    let done = wait_job(&mut mcp, &export_id);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["kind"], "export");
+    assert_eq!(done["result"]["data"]["objects"], 2, "{done}");
+    let export_artifact = done["artifacts"][0].as_str().unwrap().to_string();
+    let verified = mcp.ok(
+        "session",
+        json!({"action": "artifact", "artifact_id": export_artifact, "verify": true}),
+    );
+    assert_eq!(verified.data["verified"], true, "{}", verified.text);
+    assert_eq!(
+        verified.data["sha256"], done["result"]["data"]["sha256"],
+        "the worker's hash is the recorded one"
+    );
+    // The editing session was not touched by the worker.
+    assert!(count(&mut mcp, "Idem").contains("COUNT=2"));
+
+    // A background export that fails keeps its snapshot; resume_job runs it
+    // again once the cause is gone.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"a file where a directory should be").unwrap();
+    let blocked = blocker.join("out.glb");
+    let started = mcp.ok(
+        "file",
+        json!({"action": "export", "path": blocked, "objects": ["Idem"], "background": true}),
+    );
+    let failed_id = started.data["job_id"].as_str().unwrap().to_string();
+    let failed = wait_job(&mut mcp, &failed_id);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], "IO_ERROR", "{failed}");
+    assert_eq!(failed["resumable"], true, "{failed}");
+    std::fs::remove_file(&blocker).unwrap();
+    let resumed = mcp.ok(
+        "session",
+        json!({"action": "resume_job", "job_id": failed_id}),
+    );
+    let resumed_id = resumed.data["job_id"].as_str().unwrap().to_string();
+    let done = wait_job(&mut mcp, &resumed_id);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["resumed_from"], json!(failed_id));
+    assert!(blocked.is_file());
+    let again = mcp.call(
+        "session",
+        json!({"action": "resume_job", "job_id": failed_id}),
+    );
+    assert!(
+        again.error,
+        "a snapshot is handed over once: {}",
+        again.text
+    );
+
+    // Files written in the foreground are recorded too.
+    let fg = dir.join("fg.glb");
+    let exported = mcp.ok(
+        "file",
+        json!({"action": "export", "path": fg, "objects": ["Idem"]}),
+    );
+    assert!(
+        exported.data["artifacts"][0].as_str().is_some(),
+        "{}",
+        exported.data
+    );
+
+    // Background work refuses what it cannot do, with a code.
+    let wrong = mcp.call(
+        "file",
+        json!({"action": "save_as", "path": dir.join("x.blend"), "background": true}),
+    );
+    assert_eq!(
+        wrong.data["error"]["code"], "INVALID_ARGUMENT",
+        "{}",
+        wrong.text
+    );
+    let unknown = mcp.call(
+        "session",
+        json!({"action": "jobs", "job_id": "render-0-0-0"}),
+    );
+    assert_eq!(
+        unknown.data["error"]["code"], "NOT_FOUND",
+        "{}",
+        unknown.text
+    );
+    // render status keeps listing render jobs only.
+    let renders = mcp.ok("render", json!({"action": "status"}));
+    assert!(
+        renders.data["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["kind"] == "render"),
+        "{}",
+        renders.text
+    );
+
+    // Opening over unsaved changes keeps them in a recovery copy first.
+    let opened = mcp.ok(
+        "file",
+        json!({"action": "open", "path": copy, "discard_changes": true}),
+    );
+    let recovery = opened.data["recovery_copy"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", opened.text))
+        .to_string();
+    assert!(std::path::Path::new(&recovery).is_file());
+    assert!(
+        opened.data["artifacts"][0].as_str().is_some(),
+        "{}",
+        opened.data
+    );
+    let _ = std::fs::remove_file(&recovery);
+
+    mcp.ok("session", json!({"action": "close"}));
+    drop(mcp);
+
+    // After a restart the jobs and artifacts are still there.
+    let mut mcp = Mcp::start();
+    let listed = mcp.ok("session", json!({"action": "jobs", "limit": 500}));
+    for id in [&save_id, &export_id, &failed_id, &resumed_id] {
+        assert!(
+            listed.text.contains(id.as_str()),
+            "{id} missing:\n{}",
+            listed.text
+        );
+    }
+    let one = mcp.ok("session", json!({"action": "jobs", "job_id": save_id}));
+    assert_eq!(one.data["state"], "succeeded");
+    let verified = mcp.ok(
+        "session",
+        json!({"action": "artifact", "artifact_id": export_artifact, "verify": true}),
+    );
+    assert_eq!(verified.data["verified"], true, "{}", verified.text);
+    drop(mcp);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn paging_and_background_bake_validate_and_render_jobs() {
+    let tag = format!(
+        "{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_paging_{tag}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // nodes get: a summary, and pages of nodes with the links that touch them.
+    mcp.ok(
+        "nodes",
+        json!({"action": "apply", "target": "material:PG_Mat", "clear": true, "spec": {
+            "nodes": [
+                {"id": "Noise", "type": "ShaderNodeTexNoise"},
+                {"id": "BSDF", "type": "ShaderNodeBsdfPrincipled"},
+                {"id": "Out", "type": "ShaderNodeOutputMaterial"}],
+            "links": [["Noise", "Color", "BSDF", "Base Color"], ["BSDF", "BSDF", "Out", "Surface"]]}}),
+    );
+    let full = mcp.ok(
+        "nodes",
+        json!({"action": "get", "target": "material:PG_Mat"}),
+    );
+    assert_eq!(full.data["nodes_total"], 3, "{}", full.text);
+    assert_eq!(full.data["returned"], 3);
+    let summary = mcp.ok(
+        "nodes",
+        json!({"action": "get", "target": "material:PG_Mat", "summary": true}),
+    );
+    assert!(
+        summary.text.contains("\"linked_inputs\"") && !summary.text.contains("\"props\""),
+        "{}",
+        summary.text
+    );
+    let page = mcp.ok(
+        "nodes",
+        json!({"action": "get", "target": "material:PG_Mat", "limit": 1, "offset": 2}),
+    );
+    assert_eq!(page.data["returned"], 1, "{}", page.text);
+    assert_eq!(page.data["offset"], 2);
+    assert_eq!(page.data["links_total"], 2);
+    assert_eq!(page.data["links_returned"], 1, "{}", page.text);
+    assert!(page.text.contains("nodes 3-3 of 3"), "{}", page.text);
+
+    // measure check findings come in pages; the totals count them all.
+    for i in 0..3 {
+        mcp.ok(
+            "object",
+            json!({"action": "create", "kind": "plane", "name": format!("PG_Plane{i}"),
+                   "location": [i * 3, 0, 0]}),
+        );
+    }
+    let all = mcp.ok(
+        "measure",
+        json!({"action": "check", "objects": ["PG_Plane0", "PG_Plane1", "PG_Plane2"],
+               "profile": "print"}),
+    );
+    let total = all.data["findings_total"].as_u64().unwrap();
+    assert!(total >= 6, "{}", all.text);
+    assert_eq!(all.data["findings"].as_array().unwrap().len() as u64, total);
+    assert_eq!(all.data["errors"], 3, "{}", all.text);
+    let first = mcp.ok(
+        "measure",
+        json!({"action": "check", "objects": ["PG_Plane0", "PG_Plane1", "PG_Plane2"],
+               "profile": "print", "limit": 2}),
+    );
+    assert_eq!(first.data["findings"].as_array().unwrap().len(), 2);
+    assert_eq!(first.data["findings_total"].as_u64(), Some(total));
+    assert!(first.text.contains("next offset=2"), "{}", first.text);
+    assert!(!first.text.contains("PG_Plane2"), "{}", first.text);
+    let rest = mcp.ok(
+        "measure",
+        json!({"action": "check", "objects": ["PG_Plane0", "PG_Plane1", "PG_Plane2"],
+               "profile": "print", "offset": 2}),
+    );
+    assert_eq!(
+        rest.data["findings"].as_array().unwrap().len() as u64,
+        total - 2
+    );
+    assert_eq!(rest.data["findings"][0], all.data["findings"][2]);
+
+    // A background bake writes the image from a snapshot and leaves the
+    // scene as it was.
+    mcp.ok("uv", json!({"objects": ["PG_Plane0"]}));
+    mcp.ok(
+        "material",
+        json!({"name": "PG_Bake", "base_color": [0.8, 0.2, 0.1], "objects": ["PG_Plane0"]}),
+    );
+    let baked = dir.join("bake.png");
+    let started = mcp.ok(
+        "bake",
+        json!({"object": "PG_Plane0", "kind": "diffuse", "size": 16, "samples": 1,
+               "output": baked, "background": true}),
+    );
+    let bake_id = started.data["job_id"].as_str().unwrap().to_string();
+    let done = wait_job(&mut mcp, &bake_id);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["kind"], "bake");
+    let art = done["artifacts"][0].as_str().unwrap().to_string();
+    let verified = mcp.ok(
+        "session",
+        json!({"action": "artifact", "artifact_id": art, "verify": true}),
+    );
+    assert_eq!(verified.data["verified"], true, "{}", verified.text);
+    assert_eq!(verified.data["width"], 16);
+    let images = mcp.ok(
+        "exec",
+        json!({"code": "'IMAGES=%d' % len([i for i in D.images if i.name.startswith('PG_Plane0')])", "read_only": true}),
+    );
+    assert!(images.text.contains("IMAGES=0"), "{}", images.text);
+    let needs_output = mcp.call("bake", json!({"object": "PG_Plane0", "background": true}));
+    assert_eq!(
+        needs_output.data["error"]["code"], "INVALID_ARGUMENT",
+        "{}",
+        needs_output.text
+    );
+
+    // A background validation reopens a .blend in a fresh Blender.
+    let blend = dir.join("valid.blend");
+    mcp.ok("file", json!({"action": "save_copy", "path": blend}));
+    let started = mcp.ok(
+        "file",
+        json!({"action": "validate", "path": blend, "background": true}),
+    );
+    let done = wait_job(&mut mcp, started.data["job_id"].as_str().unwrap());
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["valid"], true, "{done}");
+    assert!(done["result"]["cold_reopen"]["objects"].as_u64().unwrap() >= 3);
+    assert_eq!(done["progress"]["done"], 2);
+    let broken = dir.join("broken.blend");
+    std::fs::write(&broken, b"not a blend file at all").unwrap();
+    let started = mcp.ok(
+        "file",
+        json!({"action": "validate", "path": broken, "background": true}),
+    );
+    let done = wait_job(&mut mcp, started.data["job_id"].as_str().unwrap());
+    assert_eq!(done["state"], "failed", "{done}");
+
+    // A render job reports progress per frame and records every frame.
+    mcp.ok(
+        "stage",
+        json!({"targets": ["PG_Plane*"], "camera": "iso", "lighting": "sun"}),
+    );
+    let frames = dir.join("anim_");
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "CYCLES", "samples": 1, "resolution": [32, 24],
+               "frames": [1, 3, 1], "output": frames}),
+    );
+    let render_id = started.data["job_id"].as_str().unwrap().to_string();
+    let busy = mcp.ok("session", json!({"action": "status"}));
+    assert!(
+        busy.data["busy"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j == &json!(render_id))
+            || busy.data["busy"]["jobs"].as_array().unwrap().is_empty(),
+        "{}",
+        busy.text
+    );
+    let done = wait_job(&mut mcp, &render_id);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    // One camera is one cell; its frames are counted inside it.
+    let progress = &done["progress"];
+    assert_eq!(
+        (&progress["done"], &progress["total"], &progress["unit"]),
+        (&json!(1), &json!(1), &json!("cells")),
+        "{done}"
+    );
+    assert_eq!(progress["fraction"], json!(1.0), "{done}");
+    assert_eq!(done["artifacts"].as_array().unwrap().len(), 3, "{done}");
+    let history = mcp.ok(
+        "session",
+        json!({"action": "jobs", "job_id": render_id, "since_event": 0}),
+    );
+    let messages: Vec<&str> = history.data["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .collect();
+    for n in 1..=3 {
+        let frame = format!("frame {n}/3");
+        assert!(
+            messages.iter().any(|m| m.ends_with(&frame)),
+            "{frame}: {}",
+            history.text
+        );
+    }
+    let status = mcp.ok("render", json!({"action": "status", "job_id": render_id}));
+    assert_eq!(status.data["state"], "succeeded");
+    assert_eq!(status.data["resolution"], json!([32, 24]));
+
+    // A cancelled job ends cancelled and cannot be resumed.
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "CYCLES", "samples": 64, "resolution": [320, 240],
+               "frames": [1, 400, 1], "output": dir.join("long_")}),
+    );
+    let long_id = started.data["job_id"].as_str().unwrap().to_string();
+    let cancelled = mcp.ok(
+        "session",
+        json!({"action": "cancel_job", "job_id": long_id}),
+    );
+    assert_eq!(cancelled.data["state"], "cancelled", "{}", cancelled.text);
+    let done = wait_job(&mut mcp, &long_id);
+    assert_eq!(done["state"], "cancelled", "{done}");
+    assert_eq!(done["resumable"], false);
+    let resume = mcp.call(
+        "session",
+        json!({"action": "resume_job", "job_id": long_id}),
+    );
+    assert!(resume.error, "{}", resume.text);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

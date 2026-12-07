@@ -350,7 +350,13 @@ fn bake<'py>(py: Python<'py>, a: &BakeArgs, saved: &mut Saved<'py>) -> OpResult 
     }
     Ok(Reply {
         text,
-        data: None,
+        data: Some(serde_json::json!({
+            "image": img.string("name")?,
+            "kind": kind.to_lowercase(),
+            "size": [size, size],
+            "output": a.output,
+            "connected": connect && input.is_some(),
+        })),
         blobs,
     })
 }

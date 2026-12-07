@@ -10,6 +10,7 @@ use crate::rna::floats;
 use bmcp_geom::analyze;
 use bmcp_proto::{CheckArgs, CheckProfile, Reply};
 use pyo3::prelude::*;
+use serde_json::{Value, json};
 use std::path::Path;
 
 const GAME_TRIS: usize = 100_000;
@@ -223,25 +224,116 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
         info.push(format!("orphan datablocks: {}", orphan_parts.join(", ")));
     }
 
-    let mut out = format!("Scene audit ({} object(s)):\n", objects.len());
-    for e in &errors {
-        out.push_str(&format!("  ERROR {e}\n"));
+    let block = Block {
+        object: None,
+        header: None,
+        errors,
+        warnings,
+        info,
+    };
+    let (body, mut data) = render(std::slice::from_ref(&block), a);
+    let out = format!(
+        "Scene audit ({} object(s)):\n{body}Total: {} error(s), {} warning(s). Profile Scene.{}\n",
+        objects.len(),
+        block.errors.len(),
+        block.warnings.len(),
+        page_note(&data)
+    );
+    data["profile"] = json!("scene");
+    data["objects"] = json!(objects.len());
+    data["errors"] = json!(block.errors.len());
+    data["warnings"] = json!(block.warnings.len());
+    Ok(Reply {
+        text: out,
+        data: Some(data),
+        ..Default::default()
+    })
+}
+
+/// The findings about one object (or the whole scene).
+struct Block {
+    object: Option<String>,
+    /// Summary line printed before the findings.
+    header: Option<String>,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    info: Vec<String>,
+}
+
+impl Block {
+    fn findings(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let tag = |level: &'static str| move |m| (level, m);
+        self.errors
+            .iter()
+            .map(tag("error"))
+            .chain(self.warnings.iter().map(tag("warning")))
+            .chain(self.info.iter().map(tag("info")))
     }
-    for w in &warnings {
-        out.push_str(&format!("  WARN  {w}\n"));
+}
+
+/// The report text and structured findings, one page of them when limit or
+/// offset is given (totals always count every finding).
+fn render(blocks: &[Block], a: &CheckArgs) -> (String, Value) {
+    let total: usize = blocks.iter().map(|b| b.findings().count()).sum();
+    let paged = a.limit.is_some() || a.offset > 0;
+    let start = a.offset.min(total);
+    let end = a
+        .limit
+        .map_or(total, |l| start.saturating_add(l).min(total));
+    let mut out = String::new();
+    let mut listed = Vec::new();
+    let mut index = 0;
+    for b in blocks {
+        let mut lines = Vec::new();
+        for (level, message) in b.findings() {
+            if (start..end).contains(&index) {
+                let tag = match level {
+                    "error" => "ERROR",
+                    "warning" => "WARN ",
+                    _ => "info ",
+                };
+                lines.push(format!("  {tag} {message}\n"));
+                listed.push(json!({"object": b.object, "level": level, "message": message}));
+            }
+            index += 1;
+        }
+        if paged && lines.is_empty() {
+            continue;
+        }
+        if let Some(h) = &b.header {
+            out.push_str(h);
+        }
+        lines.iter().for_each(|l| out.push_str(l));
+        if !paged && b.errors.is_empty() && b.warnings.is_empty() {
+            out.push_str("  ok\n");
+        }
     }
-    for i in &info {
-        out.push_str(&format!("  info  {i}\n"));
+    let data = json!({
+        "findings_total": total,
+        "offset": start,
+        "findings": listed,
+    });
+    (out, data)
+}
+
+/// " Findings a-b of n; next offset=b." when a page leaves some out.
+fn page_note(data: &Value) -> String {
+    let total = data["findings_total"].as_u64().unwrap_or(0);
+    let offset = data["offset"].as_u64().unwrap_or(0);
+    let shown = data["findings"].as_array().map_or(0, Vec::len) as u64;
+    if offset == 0 && shown == total {
+        return String::new();
     }
-    if errors.is_empty() && warnings.is_empty() {
-        out.push_str("  ok\n");
+    let end = offset + shown;
+    let mut note = format!(
+        " Findings {}-{end} of {total}",
+        offset + u64::from(shown > 0)
+    );
+    if end < total {
+        note.push_str(&format!("; next offset={end}"));
     }
-    out.push_str(&format!(
-        "Total: {} error(s), {} warning(s). Profile Scene.\n",
-        errors.len(),
-        warnings.len()
-    ));
-    Ok(Reply::text(out))
+    note.push('.');
+    note
 }
 
 pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
@@ -265,7 +357,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
         CheckProfile::Game => Some(GAME_TRIS),
         _ => None,
     });
-    let mut out = String::new();
+    let mut blocks = Vec::with_capacity(objects.len());
     let (mut errors, mut warnings, mut total_tris) = (0usize, 0usize, 0usize);
 
     for object in &objects {
@@ -396,9 +488,10 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             info.push(format!("{mods} modifier(s) not included (evaluated=false)"));
         }
 
-        out.push_str(&format!(
+        let name = object.string("name")?;
+        let header = format!(
             "{}: {}v {}e {}f {}t | {} x {} x {} | {} shell(s) | {}\n",
-            object.string("name")?,
+            name,
             s.verts,
             s.edges,
             s.faces,
@@ -414,27 +507,33 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             } else {
                 "open"
             }
-        ));
-        for e in &err {
-            out.push_str(&format!("  ERROR {e}\n"));
-        }
-        for w in &warn {
-            out.push_str(&format!("  WARN  {w}\n"));
-        }
-        for i in &info {
-            out.push_str(&format!("  info  {i}\n"));
-        }
-        if err.is_empty() && warn.is_empty() {
-            out.push_str("  ok\n");
-        }
+        );
         errors += err.len();
         warnings += warn.len();
+        blocks.push(Block {
+            object: Some(name),
+            header: Some(header),
+            errors: err,
+            warnings: warn,
+            info,
+        });
     }
+    let (mut out, mut data) = render(&blocks, a);
     out.push_str(&format!(
-        "{} object(s), {total_tris} triangles in total: {errors} error(s), {warnings} warning(s). Profile {:?}{}.\n",
+        "{} object(s), {total_tris} triangles in total: {errors} error(s), {warnings} warning(s). Profile {:?}{}.{}\n",
         objects.len(),
         a.profile,
-        budget.map(|b| format!(", budget {b} triangles per object")).unwrap_or_default()
+        budget.map(|b| format!(", budget {b} triangles per object")).unwrap_or_default(),
+        page_note(&data)
     ));
-    Ok(Reply::text(out))
+    data["profile"] = json!(format!("{:?}", a.profile).to_lowercase());
+    data["objects"] = json!(objects.len());
+    data["errors"] = json!(errors);
+    data["warnings"] = json!(warnings);
+    data["triangles"] = json!(total_tris);
+    Ok(Reply {
+        text: out,
+        data: Some(data),
+        ..Default::default()
+    })
 }

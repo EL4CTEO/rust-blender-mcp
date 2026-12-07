@@ -1,11 +1,13 @@
 //! Files: export with engine presets, import, open/save, undo.
 
 use super::util::{ensure_collection, select_only, update};
-use crate::error::{OpErr, OpResult, describe, invalid};
+use crate::error::{OpErr, OpResult, coded, describe, invalid, io_error, not_found};
 use crate::lookup::glob;
 use crate::px::{Obj, Px, Saved, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
-use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs};
+use bmcp_proto::{
+    COLD_PROBE, ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value, json};
@@ -440,16 +442,19 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         None => (json!({}), String::new()),
     };
     let Some(exp) = exporter(&ext) else {
-        return Err(invalid(format!(
-            "cannot export '.{ext}'. Supported: glb, gltf, fbx, obj, stl, ply, usd, usdc, usda, usdz, abc"
-        )));
+        return Err(coded(
+            bmcp_proto::ErrorCode::Unsupported,
+            format!(
+                "cannot export '.{ext}'. Supported: glb, gltf, fbx, obj, stl, ply, usd, usdc, usda, usdz, abc"
+            ),
+        ));
     };
     if let Some(dir) = Path::new(&a.path)
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
     {
         std::fs::create_dir_all(dir)
-            .map_err(|e| invalid(format!("cannot create {}: {e}", dir.display())))?;
+            .map_err(|e| io_error(format!("cannot create {}: {e}", dir.display())))?;
     }
 
     // Explicit objects, else the selection when asked for, else everything.
@@ -632,7 +637,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
 
 pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
     if !Path::new(&a.path).is_file() {
-        return Err(invalid(format!("file not found: {}", a.path)));
+        return Err(not_found(format!("file not found: {}", a.path)));
     }
     let ext = extension(&a.path);
     let bpy = bpy(py)?;
@@ -1048,7 +1053,7 @@ fn run_save(
     saved.restore();
     res?;
     let mut extra = String::new();
-    let mut data = None;
+    let mut data = Some(json!({"path": dest}));
     if a.verify {
         let (fmt, size, sha) = verify_blend(py, dest)?;
         extra = format!(
@@ -1134,22 +1139,27 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Open => {
             let path = require_blend(&a.path)?;
             if !Path::new(path).is_file() {
-                return Err(invalid(format!("file not found: {path}")));
+                return Err(not_found(format!("file not found: {path}")));
             }
             guard_unsaved("open")?;
+            let recovery = recovery_copy(py, dirty, &current)?;
             call_op(py, "wm.open_mainfile", &kwargs!(py, "filepath" => path))?;
             crate::runtime::set_dirty(false);
             crate::runtime::bump_revision();
             ctx::reset_baseline();
-            Ok(Reply::text(format!("Opened {path}.")))
+            Ok(with_recovery(format!("Opened {path}."), recovery))
         }
         FileAction::New => {
             guard_unsaved("start a new file")?;
+            let recovery = recovery_copy(py, dirty, &current)?;
             call_op(py, "wm.read_homefile", &PyDict::new(py))?;
             crate::runtime::set_dirty(false);
             crate::runtime::bump_revision();
             ctx::reset_baseline();
-            Ok(Reply::text("Started a new file from the startup scene."))
+            Ok(with_recovery(
+                "Started a new file from the startup scene.".into(),
+                recovery,
+            ))
         }
         FileAction::Save => {
             if current.is_empty() {
@@ -1170,9 +1180,35 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                 .filter(|d| !d.as_os_str().is_empty())
             {
                 std::fs::create_dir_all(dir)
-                    .map_err(|e| invalid(format!("cannot create {}: {e}", dir.display())))?;
+                    .map_err(|e| io_error(format!("cannot create {}: {e}", dir.display())))?;
             }
             let copy = a.action == FileAction::SaveCopy;
+            if a.background {
+                if !copy {
+                    return Err(invalid(
+                        "background applies to save_copy (and export and validate), not save_as",
+                    ));
+                }
+                if crate::runtime::deferred_save_pending(path) {
+                    return Err(crate::runtime::busy(format!(
+                        "a background save to {path} is already waiting for its turn"
+                    )));
+                }
+                // Always checked and hashed, so the copy can be recorded and verified.
+                let id = crate::runtime::defer_save(FileArgs {
+                    background: false,
+                    verify: true,
+                    guard: Default::default(),
+                    ..a.clone()
+                });
+                return Ok(Reply {
+                    text: format!(
+                        "Queued a copy to {path} for the next tick ({id}); the working file is unchanged."
+                    ),
+                    data: Some(json!({"deferred": id, "path": path})),
+                    ..Default::default()
+                });
+            }
             if a.atomic {
                 let checked = atomic_save(py, a, path)?;
                 if !copy {
@@ -1238,6 +1274,73 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Import => import(py, &a.to_import()),
         FileAction::Diff => crate::ops::filediff::run(py, a),
         FileAction::Dedupe => crate::ops::dedupe::run(py, a),
+    }
+}
+
+/// Most recovery copies kept: older ones are deleted when a new one is written.
+const RECOVERY_KEPT: usize = 10;
+
+/// Before unsaved changes are discarded by open or new, writes them to a
+/// recovery copy in the data directory and returns its path. Refuses to go
+/// on when that copy cannot be written.
+fn recovery_copy(py: Python<'_>, dirty: bool, current: &str) -> Result<Option<String>, OpErr> {
+    if !dirty {
+        return Ok(None);
+    }
+    let dir = bmcp_proto::app_dir().join("recovery");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| io_error(format!("cannot create {}: {e}", dir.display())))?;
+    let stem = Path::new(current)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "untitled".into());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir
+        .join(format!("{stem}-{stamp}-{}.blend", std::process::id()))
+        .to_string_lossy()
+        .replace('\\', "/");
+    call_op(
+        py,
+        "wm.save_as_mainfile",
+        &kwargs!(py, "filepath" => path.as_str(), "copy" => true),
+    )
+    .map_err(|e| {
+        io_error(format!(
+            "could not write a recovery copy of the unsaved changes, so nothing was discarded: {}",
+            e.message(py)
+        ))
+    })?;
+    let _ = std::fs::remove_file(format!("{path}1"));
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "blend"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    let excess = kept.len().saturating_sub(RECOVERY_KEPT);
+    for (_, old) in kept.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(Some(path))
+}
+
+fn with_recovery(text: String, recovery: Option<String>) -> Reply {
+    match recovery {
+        None => Reply::text(text),
+        Some(path) => {
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).ok();
+            Reply {
+                text: format!("{text} The unsaved changes were kept in a recovery copy: {path}"),
+                data: Some(json!({"recovery_copy": {"path": path, "size_bytes": bytes}})),
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -1349,27 +1452,6 @@ fn atomic_save(py: Python<'_>, a: &FileArgs, path: &str) -> Result<BlendFile, Op
     let _ = std::fs::remove_file(format!("{tmp}1"));
     result
 }
-
-/// Python run by the cold-reopen Blender once it has loaded the file.
-const COLD_PROBE: &str = r#"
-import bpy, json, os
-s = bpy.context.scene
-missing = [i.name for i in bpy.data.images
-           if i.source == 'FILE' and not i.packed_file and i.filepath
-           and not os.path.exists(bpy.path.abspath(i.filepath))]
-print("BMCP_VALIDATE " + json.dumps({
-    "objects": len(bpy.data.objects),
-    "scene_objects": len(s.objects),
-    "scenes": len(bpy.data.scenes),
-    "scene": s.name,
-    "active_camera": s.camera.name if s.camera else None,
-    "engine": s.render.engine,
-    "missing_images": len(missing),
-    "missing_image_names": missing[:20],
-    "file_version": ".".join(str(v) for v in bpy.data.version),
-    "blender_version": bpy.app.version_string,
-}))
-"#;
 
 /// Longest a cold reopen may take before it counts as a failure.
 const COLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -1495,7 +1577,7 @@ fn validate(py: Python<'_>, a: &FileArgs, current: &str) -> OpResult {
         None => current.to_string(),
     };
     if !Path::new(&path).is_file() {
-        return Err(invalid(format!("file not found: {path}")));
+        return Err(not_found(format!("file not found: {path}")));
     }
     let mut data = json!({"path": path, "valid": false});
     let mut lines = Vec::new();

@@ -1,6 +1,6 @@
 //! Name resolution with errors that tell the model what does exist.
 
-use crate::error::{OpErr, invalid};
+use crate::error::{OpErr, invalid, not_found};
 use crate::px::{Obj, Px, bpy};
 use pyo3::prelude::*;
 
@@ -83,7 +83,7 @@ pub fn by_name<'py>(coll: &Obj<'py>, what: &str, name: &str) -> Result<Obj<'py>,
     } else {
         format!("available: {}", shown.join(", "))
     };
-    Err(invalid(format!("no {what} named '{name}'; {hint}")))
+    Err(not_found(format!("no {what} named '{name}'; {hint}")))
 }
 
 pub fn object<'py>(py: Python<'py>, name: &str) -> Result<Obj<'py>, OpErr> {
@@ -123,9 +123,37 @@ pub fn objects<'py>(py: Python<'py>, patterns: &[String]) -> Result<Vec<Obj<'py>
             }
         }
         if !any {
-            return Err(invalid(format!(
+            return Err(not_found(format!(
                 "no object in the scene matches '{pattern}'"
             )));
+        }
+    }
+    Ok(out)
+}
+
+/// Names of the scene objects the patterns resolve to, without failing on
+/// a name or glob that matches nothing (expect_count checks the total).
+pub fn matching_names(py: Python<'_>, patterns: &[String]) -> PyResult<Vec<String>> {
+    let bpy = bpy(py)?;
+    let data = bpy.path("data.objects")?;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let scene_objects = bpy.path("context.scene.objects")?.each()?;
+    for pattern in patterns {
+        if !data.call_method1("get", (pattern.as_str(),))?.is_none() {
+            if seen.insert(pattern.clone()) {
+                out.push(pattern.clone());
+            }
+            continue;
+        }
+        if !pattern.contains(['*', '?']) {
+            continue;
+        }
+        for o in &scene_objects {
+            let name = o.string("name")?;
+            if glob(pattern, &name) && seen.insert(name.clone()) {
+                out.push(name);
+            }
         }
     }
     Ok(out)

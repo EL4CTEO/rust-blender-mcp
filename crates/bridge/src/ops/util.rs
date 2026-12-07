@@ -219,3 +219,102 @@ pub fn real_users(data: &Obj<'_>) -> PyResult<i64> {
 pub fn rad(v: f64) -> f64 {
     v.to_radians()
 }
+
+/// Refuses an operation whose guard no longer holds, before anything runs:
+/// the scene revision moved on (expected_revision), or the objects it names
+/// resolve to another number than expect_count. Jobs run one at a time on
+/// the main thread, so nothing can change between this check and the call.
+pub fn check_guard(py: Python<'_>, op: &bmcp_proto::Op, what: &str) -> Result<(), OpErr> {
+    let Some(guard) = op.guard() else {
+        return Ok(());
+    };
+    check_revision(guard.expected_revision, what)?;
+    check_count(py, op)
+}
+
+/// expected_revision against the scene revision now.
+pub fn check_revision(expected: Option<u64>, what: &str) -> Result<(), OpErr> {
+    let current = crate::runtime::revision();
+    if let Some(expected) = expected
+        && expected != current
+    {
+        return Err(crate::error::coded(
+            bmcp_proto::ErrorCode::RevisionConflict,
+            format!(
+                "revision conflict: expected {expected}, current {current}. The scene changed since {what} was planned: read it again (scene and file show the revision) and resubmit. Nothing was run."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// expect_count against what the objects (or the target) of the call
+/// resolve to now.
+pub fn check_count(py: Python<'_>, op: &bmcp_proto::Op) -> Result<(), OpErr> {
+    use bmcp_proto::{ErrorCode, Op};
+    let Some(guard) = op.guard() else {
+        return Ok(());
+    };
+    let Some(want) = guard.expect_count else {
+        return Ok(());
+    };
+    // What the call names: a list of objects (names or globs), or one target.
+    let single = |found: bool, label: &str| (usize::from(found), vec![label.to_string()]);
+    let resolves = |t: &str| crate::lookup::target(py, t).is_ok();
+    let (got, names) = match op {
+        Op::Object(a) if !a.objects.is_empty() => {
+            let n = crate::lookup::matching_names(py, &a.objects)?;
+            (n.len(), n)
+        }
+        Op::Modifier(a) if !a.objects.is_empty() => names_of(py, &a.objects)?,
+        Op::Material(a) if !a.objects.is_empty() => names_of(py, &a.objects)?,
+        Op::MeshEdit(a) if !a.objects.is_empty() => names_of(py, &a.objects)?,
+        Op::Uv(a) if !a.objects.is_empty() => names_of(py, &a.objects)?,
+        Op::File(a) if !a.objects.is_empty() => names_of(py, &a.objects)?,
+        Op::Stage(a) if !a.targets.is_empty() => names_of(py, &a.targets)?,
+        Op::Set(a) => single(resolves(&a.target), &a.target),
+        Op::Nodes(a) if a.target.is_some() => {
+            let t = a.target.as_deref().unwrap_or_default();
+            single(super::nodes::resolve(py, t, false, "").is_ok(), t)
+        }
+        Op::Animate(a) if a.target.is_some() => {
+            let t = a.target.as_deref().unwrap_or_default();
+            single(resolves(t), t)
+        }
+        Op::Bake(a) => single(crate::lookup::object(py, &a.object).is_ok(), &a.object),
+        _ => {
+            return Err(invalid(format!(
+                "expect_count applies to calls that name objects or a target; '{}' here names none",
+                op.name()
+            )));
+        }
+    };
+    if got != want {
+        let shown: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
+        return Err(crate::error::coded(
+            ErrorCode::CountMismatch,
+            format!(
+                "expect_count: expected {want}, the names resolve to {got}{}. Nothing was run.",
+                if shown.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({}{})",
+                        shown.join(", "),
+                        if names.len() > shown.len() {
+                            ", ..."
+                        } else {
+                            ""
+                        }
+                    )
+                }
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn names_of(py: Python<'_>, patterns: &[String]) -> PyResult<(usize, Vec<String>)> {
+    let names = crate::lookup::matching_names(py, patterns)?;
+    Ok((names.len(), names))
+}

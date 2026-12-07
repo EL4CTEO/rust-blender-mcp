@@ -1,25 +1,35 @@
-//! Non-blocking background render jobs running in isolated Blender workers
-//! from a checkpoint copy of the active scene, keeping the editing session free.
+//! Background jobs that keep the editing session free: renders, exports and
+//! bakes run in isolated Blender workers from a snapshot of the scene, a
+//! save_copy runs on the bridge's next tick, and a validation opens a .blend
+//! in a fresh Blender. Every job is a JSON record under the data directory
+//! with its state, progress and a numbered event log, so it outlives the
+//! server: a job that was running when its server stopped reads as
+//! interrupted, and a failed or interrupted render, export or bake can be
+//! resumed from its snapshot.
 //!
-//! A worker is a background Blender that loads the bridge module and runs
-//! the same render code as action=run (`bmcp_bridge.render_job`). It prints
-//! one `BMCP_EVENT {json}` line per cell state change; Blender's own render
-//! log (`Sample n/N`) gives the fraction of the cell that is rendering.
+//! A worker is a background Blender that loads the bridge module. A render
+//! worker runs the same render code as action=run (`bmcp_bridge.render_job`)
+//! and prints one `BMCP_EVENT {json}` line per cell state change; Blender's
+//! own render log (`Sample n/N`) gives the fraction of the cell that is
+//! rendering. An export or bake worker runs one operation
+//! (`bmcp_bridge.run_once`) and prints its outcome.
 
+use crate::artifacts::{Artifacts, decode_check, now_ms};
+use crate::client::{CallError, Client};
 use crate::sessions::find_blender;
 use anyhow::{Context, bail};
-use bmcp_proto::RenderArgs;
-use bmcp_proto::files;
 use bmcp_proto::render::sample_progress;
+use bmcp_proto::{DeferredArgs, FileArgs, Guard, Op, RenderArgs, files};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -31,12 +41,51 @@ const EVENT_PREFIX: &str = "BMCP_EVENT ";
 pub const MIN_FREE_ENV: &str = "BMCP_MIN_FREE_GB";
 pub const DEFAULT_MIN_FREE_GB: f64 = 2.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Terminal records kept, newest first; older ones go with their snapshot.
+const KEPT: usize = 300;
+/// Terminal records older than this are forgotten.
+const MAX_AGE_MS: u64 = 30 * 24 * 3600 * 1000;
+/// A failed or interrupted job can be resumed for this long; then its
+/// snapshot is deleted.
+const SNAPSHOT_MAX_AGE_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Events kept per job (their numbers keep counting).
+const EVENTS_KEPT: usize = 200;
+/// Longest a status request may wait for a change.
+pub const MAX_WAIT_MS: u64 = 30_000;
+/// A running job's record is saved at most this often for plain log lines.
+const PERSIST_EVERY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Render,
+    Export,
+    Bake,
+    Save,
+    Validate,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Render => "render",
+            JobKind::Export => "export",
+            JobKind::Bake => "bake",
+            JobKind::Save => "save",
+            JobKind::Validate => "validate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum JobState {
     Running,
     Succeeded,
     Failed,
     Cancelled,
+    /// Was running when the server that owned it stopped.
+    Interrupted,
 }
 
 impl JobState {
@@ -46,12 +95,34 @@ impl JobState {
             JobState::Succeeded => "succeeded",
             JobState::Failed => "failed",
             JobState::Cancelled => "cancelled",
+            JobState::Interrupted => "interrupted",
         }
     }
 }
 
-/// One camera or viewpoint of a job.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    pub unit: String,
+    /// Overall fraction done, for a render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+    /// The worker's last progress message, for a render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub unix_ms: u64,
+    pub message: String,
+}
+
+/// One camera or viewpoint of a render job.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Cell {
     pub camera: String,
     pub viewpoint: Option<String>,
@@ -85,6 +156,10 @@ impl Cell {
             self.state.as_str(),
             "succeeded" | "skipped" | "failed" | "cancelled"
         )
+    }
+
+    fn written(&self) -> bool {
+        matches!(self.state.as_str(), "succeeded" | "skipped")
     }
 
     /// The fraction of the cell done, from what the worker last said.
@@ -122,43 +197,165 @@ impl Cell {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobRecord {
     pub id: String,
+    pub kind: JobKind,
     pub state: JobState,
-    pub output: PathBuf,
+    /// The server process that runs (or ran) it.
+    pub owner_pid: u32,
+    pub created_unix_ms: u64,
+    #[serde(default)]
+    pub finished_unix_ms: Option<u64>,
+    /// The main file the job writes (a render's output directory when it
+    /// has several cells).
+    #[serde(default)]
+    pub output: Option<String>,
+    /// Every file it should write (a render: the planned output of each cell).
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
     pub engine: Option<String>,
+    #[serde(default)]
     pub samples: Option<u32>,
+    #[serde(default)]
     pub resolution: Option<[u32; 2]>,
+    #[serde(default)]
     pub camera: Option<String>,
-    pub started: Instant,
-    pub elapsed_s: Option<f64>,
+    #[serde(default)]
     pub size_bytes: Option<u64>,
+    #[serde(default)]
     pub exit_code: Option<i32>,
+    #[serde(default)]
     pub log_tail: Vec<String>,
-    pub cells: Vec<Cell>,
-    pub output_dir: Option<String>,
-    /// The worker's error message, when it reported one.
-    pub error: Option<String>,
-    /// The worker's final reply data (legend, light groups, ...).
+    #[serde(default)]
+    pub progress: Progress,
+    #[serde(default)]
+    pub events: Vec<Event>,
+    #[serde(default)]
+    pub last_event: u64,
+    /// {code, message} of a failure.
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// What the work reported (export receipt, save check, validation, the
+    /// render worker's final data).
+    #[serde(default)]
     pub result: Option<Value>,
-    /// The animation's [start, end, step], to find its first frame.
+    /// The scene snapshot the worker reads, kept until the job succeeds so a
+    /// failed or interrupted job can be resumed.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// The arguments it was started with.
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub source_revision: Option<u64>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub resumed_from: Option<String>,
+    /// For a save: the id of the work deferred inside Blender.
+    #[serde(default)]
+    pub bridge_id: Option<String>,
+    /// For a render: its cameras or viewpoints.
+    #[serde(default)]
+    pub cells: Vec<Cell>,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// For a render: the animation's [start, end, step], to find its frames.
+    #[serde(default)]
     pub frames: Option<[i32; 3]>,
-    /// The worker's last progress message.
-    pub message: Option<String>,
     /// What could not be done as asked: passes this Blender lacks, an
     /// unknown amount of free space, an unreadable BMCP_MIN_FREE_GB.
+    #[serde(default)]
     pub warnings: Vec<String>,
-    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+/// A fresh job id.
+pub fn new_id(kind: JobKind) -> String {
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}-{}-{seq}-{:x}",
+        kind.as_str(),
+        std::process::id(),
+        now_ms()
+    )
 }
 
 impl JobRecord {
-    pub fn elapsed(&self) -> f64 {
-        self.elapsed_s
-            .unwrap_or_else(|| self.started.elapsed().as_secs_f64())
+    fn new(kind: JobKind, args: Value) -> Self {
+        Self::with_id(new_id(kind), kind, args)
     }
 
-    /// (finished cells, total, overall fraction).
-    pub fn progress(&self) -> (usize, usize, f64) {
+    fn with_id(id: String, kind: JobKind, args: Value) -> Self {
+        Self {
+            id,
+            kind,
+            state: JobState::Running,
+            owner_pid: std::process::id(),
+            created_unix_ms: now_ms(),
+            finished_unix_ms: None,
+            output: None,
+            outputs: Vec::new(),
+            engine: None,
+            samples: None,
+            resolution: None,
+            camera: None,
+            size_bytes: None,
+            exit_code: None,
+            log_tail: Vec::new(),
+            progress: Progress::default(),
+            events: Vec::new(),
+            last_event: 0,
+            error: None,
+            result: None,
+            snapshot: None,
+            args,
+            source_revision: None,
+            artifacts: Vec::new(),
+            resumed_from: None,
+            bridge_id: None,
+            cells: Vec::new(),
+            output_dir: None,
+            frames: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn elapsed(&self) -> f64 {
+        let end = self.finished_unix_ms.unwrap_or_else(now_ms);
+        end.saturating_sub(self.created_unix_ms) as f64 / 1000.0
+    }
+
+    pub fn event(&mut self, message: impl Into<String>) {
+        self.last_event += 1;
+        self.events.push(Event {
+            seq: self.last_event,
+            unix_ms: now_ms(),
+            message: message.into(),
+        });
+        if self.events.len() > EVENTS_KEPT {
+            let excess = self.events.len() - EVENTS_KEPT;
+            self.events.drain(..excess);
+        }
+    }
+
+    fn resumable(&self) -> bool {
+        matches!(self.state, JobState::Failed | JobState::Interrupted)
+            && matches!(self.kind, JobKind::Render | JobKind::Export | JobKind::Bake)
+            && self
+                .snapshot
+                .as_deref()
+                .is_some_and(|s| Path::new(s).is_file())
+    }
+
+    /// The failure message, if any.
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_ref().and_then(|e| e["message"].as_str())
+    }
+
+    /// (finished cells, total, overall fraction) of a render.
+    pub fn cell_progress(&self) -> (usize, usize, f64) {
         let total = self.cells.len();
         let done = self.cells.iter().filter(|c| c.finished()).count();
         let running: f64 = self
@@ -175,17 +372,26 @@ impl JobRecord {
         (done, total, fraction)
     }
 
-    pub fn to_json(&self) -> Value {
-        let (done, total, fraction) = self.progress();
-        let running = self
-            .cells
-            .iter()
-            .find(|c| c.state == "running")
-            .map(|c| json!({"camera": c.camera, "fraction": round3(c.fraction)}));
+    /// A render's progress, from its cells.
+    fn sync_cell_progress(&mut self) {
+        if self.kind != JobKind::Render || self.cells.is_empty() {
+            return;
+        }
+        let (done, total, fraction) = self.cell_progress();
+        self.progress.done = done as u64;
+        self.progress.total = total as u64;
+        self.progress.unit = "cells".into();
+        self.progress.fraction = Some(round3(fraction));
+    }
+
+    /// The record as a tool reports it. events: None leaves them out, Some(n)
+    /// lists those after event n.
+    pub fn to_json(&self, events_after: Option<u64>) -> Value {
         let mut v = json!({
             "job_id": self.id,
+            "kind": self.kind.as_str(),
             "state": self.state.as_str(),
-            "output": self.output.to_string_lossy(),
+            "output": self.output,
             "engine": self.engine,
             "samples": self.samples,
             "resolution": self.resolution,
@@ -194,33 +400,73 @@ impl JobRecord {
             "size_bytes": self.size_bytes,
             "exit_code": self.exit_code,
             "log_tail": self.log_tail,
-            "cells": self.cells.iter().map(Cell::to_json).collect::<Vec<_>>(),
-            "progress": {"done": done, "total": total, "fraction": round3(fraction)},
-            "running": running,
-            "output_dir": self.output_dir,
+            "progress": self.progress,
+            "last_event": self.last_event,
             "error": self.error,
+            "result": self.result,
+            "artifacts": self.artifacts,
+            "source_revision": self.source_revision,
+            "created_unix_ms": self.created_unix_ms,
+            "resumable": self.resumable(),
+            "resumed_from": self.resumed_from,
         });
-        if let Some(m) = &self.message {
-            v["progress"]["message"] = json!(m);
-        }
-        let warnings = self.all_warnings();
-        if !warnings.is_empty() {
-            v["warnings"] = json!(warnings);
-        }
-        if let Some(result) = &self.result {
-            for key in [
-                "legend",
-                "light_groups",
-                "passes",
-                "pass_format",
-                "exposures",
-            ] {
-                if let Some(x) = result.get(key) {
-                    v[key] = x.clone();
+        if self.kind == JobKind::Render {
+            let running = self
+                .cells
+                .iter()
+                .find(|c| c.state == "running")
+                .map(|c| json!({"camera": c.camera, "fraction": round3(c.fraction)}));
+            v["cells"] = json!(self.cells.iter().map(Cell::to_json).collect::<Vec<_>>());
+            v["running"] = json!(running);
+            v["output_dir"] = json!(self.output_dir);
+            let warnings = self.all_warnings();
+            if !warnings.is_empty() {
+                v["warnings"] = json!(warnings);
+            }
+            if let Some(result) = &self.result {
+                for key in [
+                    "legend",
+                    "light_groups",
+                    "passes",
+                    "pass_format",
+                    "exposures",
+                ] {
+                    if let Some(x) = result.get(key) {
+                        v[key] = x.clone();
+                    }
                 }
             }
+        } else if let Some(m) = v.as_object_mut() {
+            // Render settings mean nothing for the other kinds.
+            for k in ["engine", "samples", "resolution", "camera"] {
+                m.remove(k);
+            }
+        }
+        if let Some(after) = events_after {
+            let list: Vec<&Event> = self.events.iter().filter(|e| e.seq > after).collect();
+            v["events"] = json!(list);
         }
         v
+    }
+
+    /// One line for listings.
+    pub fn line(&self) -> String {
+        let progress = if self.progress.total > 0 {
+            format!(
+                " | {}/{} {}",
+                self.progress.done, self.progress.total, self.progress.unit
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{} | {} | {} | {:.2}s{progress} | {}",
+            self.id,
+            self.kind.as_str(),
+            self.state.as_str(),
+            self.elapsed(),
+            self.output.as_deref().unwrap_or("-")
+        )
     }
 
     /// The job's warnings and those of its cells, without repeats.
@@ -241,13 +487,15 @@ impl JobRecord {
         all
     }
 
-    /// Reads one line of worker output. Returns false when it is plain log.
+    /// Reads one line of render worker output. Returns false when it is
+    /// plain log.
     fn apply_line(&mut self, line: &str) -> bool {
         // Other output on the same pipe can precede an event on its line.
         if let Some(at) = line.find(EVENT_PREFIX) {
             if let Ok(event) = serde_json::from_str::<Value>(&line[at + EVENT_PREFIX.len()..]) {
                 self.apply_event(&event);
             }
+            self.sync_cell_progress();
             return true;
         }
         if let Some((n, total)) = sample_progress(line)
@@ -255,6 +503,7 @@ impl JobRecord {
         {
             cell.sample = n as f64 / total as f64;
             cell.fraction = cell.compose();
+            self.sync_cell_progress();
         }
         false
     }
@@ -266,6 +515,7 @@ impl JobRecord {
                 let Some(cell) = index.and_then(|i| self.cells.get_mut(i)) else {
                     return;
                 };
+                let before = (cell.state.clone(), cell.frames_done);
                 if let Some(state) = e["state"].as_str() {
                     cell.state = state.to_string();
                 }
@@ -310,10 +560,31 @@ impl JobRecord {
                     cell.sample = 0.0;
                 }
                 cell.fraction = cell.compose();
+                let message = if before.0 != cell.state {
+                    Some(format!(
+                        "cell {}: {}{}",
+                        cell.camera,
+                        cell.state,
+                        match (&cell.error, &cell.output) {
+                            (Some(err), _) if !cell.written() => format!(" ({err})"),
+                            (_, Some(o)) if cell.written() => format!(" -> {o}"),
+                            _ => String::new(),
+                        }
+                    ))
+                } else if before.1 != cell.frames_done
+                    && let (Some(done), Some(total)) = (cell.frames_done, cell.frames_total)
+                {
+                    Some(format!("cell {}: frame {done}/{total}", cell.camera))
+                } else {
+                    None
+                };
+                if let Some(m) = message {
+                    self.event(m);
+                }
             }
             Some("progress") => {
                 if let Some(m) = e["message"].as_str() {
-                    self.message = Some(m.to_string());
+                    self.progress.message = Some(m.to_string());
                 }
                 // A single cell without frame counts is the whole job.
                 let fraction = e["fraction"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -325,58 +596,124 @@ impl JobRecord {
                 }
             }
             Some("done") => self.result = Some(e["data"].clone()),
-            Some("error") => self.error = e["message"].as_str().map(String::from),
+            Some("error") => {
+                self.error = e["message"]
+                    .as_str()
+                    .map(|m| json!({"code": "INTERNAL", "message": m}));
+            }
             _ => {}
         }
     }
 
-    /// Final states once the worker has exited.
-    fn finish(&mut self, cancelled: bool, success: bool) {
+    /// The final state of a render once its worker has exited: unfinished
+    /// cells fail or are cancelled with the job.
+    fn settle_cells(&mut self, cancelled: bool, success: bool) -> JobState {
         if !cancelled && !success && self.error.is_none() {
             // The worker died before reporting (crash, missing bridge, bad file).
-            self.error = Some(format!(
+            let message = format!(
                 "the render worker exited with code {}; see log_tail",
                 self.exit_code
                     .map_or_else(|| "unknown".to_string(), |c| c.to_string())
-            ));
+            );
+            self.error = Some(json!({"code": "INTERNAL", "message": message}));
         }
+        let error = self.error_message().map(String::from);
         for cell in &mut self.cells {
             if !cell.finished() {
                 cell.state = if cancelled { "cancelled" } else { "failed" }.into();
                 if !cancelled && cell.error.is_none() {
-                    cell.error = self.error.clone();
+                    cell.error = error.clone();
                 }
             }
         }
-        let all_ok = self
-            .cells
-            .iter()
-            .all(|c| matches!(c.state.as_str(), "succeeded" | "skipped"));
-        self.state = if cancelled {
+        let all_ok = self.cells.iter().all(Cell::written);
+        if self.cells.len() == 1 {
+            let cell = &self.cells[0];
+            if let Some(o) = &cell.output {
+                self.output = Some(o.clone());
+            }
+            // A failed or cancelled cell may leave an older file at the same path.
+            self.size_bytes = cell
+                .written()
+                .then(|| {
+                    cell.bytes.or_else(|| {
+                        self.output
+                            .as_deref()
+                            .and_then(|o| std::fs::metadata(o).ok())
+                            .map(|m| m.len())
+                    })
+                })
+                .flatten();
+        }
+        self.sync_cell_progress();
+        if cancelled {
             JobState::Cancelled
         } else if success && all_ok {
             JobState::Succeeded
         } else {
             JobState::Failed
-        };
-        if self.cells.len() == 1 {
-            let cell = &self.cells[0];
-            if let Some(o) = &cell.output {
-                self.output = PathBuf::from(o);
-            }
-            // A failed or cancelled cell may leave an older file at the same path.
-            self.size_bytes = matches!(cell.state.as_str(), "succeeded" | "skipped")
-                .then(|| {
-                    cell.bytes
-                        .or_else(|| std::fs::metadata(&self.output).ok().map(|m| m.len()))
-                })
-                .flatten();
         }
+    }
+
+    /// The files a render wrote: each finished cell's output (every frame
+    /// of an animation) and its pass and exposure files, with the hashes
+    /// the worker computed. A file listed twice (an animation's frames are
+    /// both its output and its files) counts once, with its hash.
+    fn rendered_files(&self) -> Vec<(String, Option<String>)> {
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
+        let mut add =
+            |path: String, sha: Option<String>| match out.iter_mut().find(|(p, _)| *p == path) {
+                Some((_, known)) => {
+                    if known.is_none() {
+                        *known = sha;
+                    }
+                }
+                None => out.push((path, sha)),
+            };
+        for cell in self.cells.iter().filter(|c| c.written()) {
+            if let Some(o) = cell.output.as_deref() {
+                if o.ends_with("####") {
+                    frame_files(o, self.frames)
+                        .into_iter()
+                        .for_each(|p| add(p, None));
+                } else {
+                    add(o.to_string(), cell.sha256.clone());
+                }
+            }
+            for f in &cell.files {
+                if let Some(p) = f["path"].as_str() {
+                    add(p.to_string(), f["sha256"].as_str().map(String::from));
+                }
+            }
+        }
+        out
     }
 }
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// The frame files on disk of a frame pattern (`dir/Cam_####`) within
+/// `frames` ([start, end, step]).
+fn frame_files(pattern: &str, frames: Option<[i32; 3]>) -> Vec<String> {
+    let Some([start, end, step]) = frames else {
+        return files::first_frame_on_disk(pattern, None)
+            .map(|p| vec![p.to_string_lossy().into_owned()])
+            .unwrap_or_default();
+    };
+    let (dir, prefix, _) = files::output_prefix(pattern);
+    let mut out = Vec::new();
+    for n in (start..=end).step_by(step.max(1) as usize) {
+        let found = ["png", "jpg", "jpeg", "exr", "tif", "tiff"]
+            .iter()
+            .map(|ext| dir.join(format!("{prefix}{n:04}.{ext}")))
+            .find(|p| p.is_file());
+        if let Some(p) = found {
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
+    out
 }
 
 /// `start` admission: enough free space where the outputs go. `extra` is
@@ -431,24 +768,77 @@ pub fn min_free_gb() -> (f64, Option<String>) {
     parse_min_free_gb(std::env::var(MIN_FREE_ENV).ok().as_deref())
 }
 
-/// The Python a worker runs: loads this server's own bridge file by path
-/// (not a `bmcp_bridge` an add-on or sys.path might offer instead), checks
-/// that it is this version, and renders.
-fn worker_script(module_dir: &Path, args_lit: &str, preview_lit: &str) -> anyhow::Result<String> {
+/// The Python that loads this server's own bridge file by path (not a
+/// `bmcp_bridge` an add-on or sys.path might offer instead) as `m` and
+/// checks that it is this version.
+fn load_bridge(module_dir: &Path) -> anyhow::Result<String> {
     let file = module_dir.join(crate::sessions::module_file_name());
     let file_lit = serde_json::to_string(&file.to_string_lossy())?;
     let version_lit = serde_json::to_string(env!("CARGO_PKG_VERSION"))?;
     let module_lit = serde_json::to_string(crate::sessions::BRIDGE_MODULE)?;
     Ok(format!(
-        "import sys, importlib.util as u; s = u.spec_from_file_location({module_lit}, {file_lit}); m = u.module_from_spec(s); sys.modules[{module_lit}] = m; s.loader.exec_module(m); assert m.__version__ == {version_lit}, 'the bridge is version ' + m.__version__ + ', not {version}'; m.render_job({args_lit}, {preview_lit})",
+        "import sys, importlib.util as u; s = u.spec_from_file_location({module_lit}, {file_lit}); m = u.module_from_spec(s); sys.modules[{module_lit}] = m; s.loader.exec_module(m); assert m.__version__ == {version_lit}, 'the bridge is version ' + m.__version__ + ', not {version}'",
         version = env!("CARGO_PKG_VERSION")
     ))
 }
 
-/// Deletes the checkpoint of a job that never got as far as a running worker.
-struct CheckpointGuard(Option<PathBuf>);
+/// The Python a render worker runs: loads the bridge and renders.
+fn worker_script(module_dir: &Path, args_lit: &str, preview_lit: &str) -> anyhow::Result<String> {
+    Ok(format!(
+        "{}; m.render_job({args_lit}, {preview_lit})",
+        load_bridge(module_dir)?
+    ))
+}
 
-impl Drop for CheckpointGuard {
+/// Whether a process with this id runs on this machine.
+pub fn process_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // A reused pid that runs another program is not the server.
+        let ours = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.file_name().map(|n| n.to_owned()));
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) => ours.is_none_or(|o| exe.file_name() == Some(o.as_os_str())),
+            Err(_) => Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+    }
+}
+
+/// A job this server runs, with the means to stop it.
+struct Live {
+    rec: JobRecord,
+    cancel: Option<oneshot::Sender<()>>,
+    /// For a save: the connection to the Blender that runs it.
+    client: Option<Arc<Client>>,
+    /// When the record was last saved.
+    persisted: Instant,
+}
+
+/// Deletes a snapshot (a render's checkpoint) that never got as far as a
+/// running job.
+struct SnapshotGuard(Option<PathBuf>);
+
+impl Drop for SnapshotGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
@@ -467,25 +857,545 @@ impl Drop for PreviewDirGuard {
     }
 }
 
-#[derive(Default)]
-pub struct RenderJobs {
-    jobs: Mutex<HashMap<String, JobRecord>>,
+/// True when a file a job should write is already there, written after the
+/// job began, and reads back as what it claims to be.
+fn output_is_valid(path: &Path, since_ms: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|t| t.as_millis() as u64 + 1000 >= since_ms);
+    fresh
+        && meta.len() > 0
+        && match decode_check(path) {
+            Some(r) => r.is_ok(),
+            None => true,
+        }
 }
 
-impl RenderJobs {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+/// Turns a finished worker into the final state of its job.
+type Interpret = Box<dyn FnOnce(&Jobs, &str, Exit) + Send>;
+
+/// What a worker process left behind.
+struct Exit {
+    cancelled: bool,
+    status: Option<std::process::ExitStatus>,
+    result: Option<Value>,
+    probe: Option<Value>,
+}
+
+pub struct Jobs {
+    dir: PathBuf,
+    live: Mutex<HashMap<String, Live>>,
+    changed: Notify,
+    pub artifacts: Arc<Artifacts>,
+}
+
+impl Jobs {
+    /// Opens the registry in `dir`: jobs left running by a server that is
+    /// gone become interrupted, and old records are pruned.
+    pub fn open(dir: PathBuf, artifacts: Arc<Artifacts>) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(dir.join("snapshots"));
+        let jobs = Arc::new(Self {
+            dir,
+            live: Mutex::default(),
+            changed: Notify::new(),
+            artifacts,
+        });
+        let mut records = jobs.disk_records();
+        records.sort_by_key(|r| std::cmp::Reverse(r.created_unix_ms));
+        let now = now_ms();
+        let mut referenced = std::collections::HashSet::new();
+        for (index, rec) in records.iter_mut().enumerate() {
+            let terminal = rec.state != JobState::Running;
+            let age = now.saturating_sub(rec.created_unix_ms);
+            if terminal && (index >= KEPT || age > MAX_AGE_MS) {
+                if let Some(s) = &rec.snapshot {
+                    let _ = std::fs::remove_file(s);
+                }
+                let _ = std::fs::remove_file(jobs.file_of(&rec.id));
+                continue;
+            }
+            if terminal
+                && age > SNAPSHOT_MAX_AGE_MS
+                && let Some(s) = rec.snapshot.take()
+            {
+                let _ = std::fs::remove_file(s);
+                rec.event("snapshot deleted after 7 days: no longer resumable");
+                jobs.persist(rec);
+            }
+            if let Some(s) = &rec.snapshot {
+                referenced.insert(PathBuf::from(s));
+            }
+        }
+        // Snapshots no record holds (a server that stopped between saving
+        // one and starting its job), once they are a day old.
+        for entry in std::fs::read_dir(jobs.dir.join("snapshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d > Duration::from_secs(24 * 3600));
+            if stale && !referenced.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        jobs
     }
 
-    /// A fresh job id.
-    pub fn next_id() -> String {
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        format!("render-{}-{seq}", std::process::id())
+    fn file_of(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
     }
 
-    /// Starts a worker on `checkpoint`. `args` has its output resolved and
-    /// `plan` is what the editing Blender planned (cells and outputs).
-    pub fn start(
+    /// A new, unique path for a scene snapshot.
+    pub fn snapshot_path(&self) -> PathBuf {
+        self.dir.join("snapshots").join(format!(
+            "snap-{}-{}-{}.blend",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            now_ms()
+        ))
+    }
+
+    fn persist(&self, rec: &JobRecord) {
+        let path = self.file_of(&rec.id);
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(rec)
+            && std::fs::write(&tmp, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Reads a record from disk, marking it interrupted when the server
+    /// that ran it is gone.
+    fn read_disk(&self, path: &Path) -> Option<JobRecord> {
+        let mut rec: JobRecord = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let mine = rec.owner_pid == std::process::id();
+        let orphaned = rec.state == JobState::Running
+            && ((mine && !self.live.lock().unwrap().contains_key(&rec.id))
+                || (!mine && !process_alive(rec.owner_pid)));
+        if orphaned {
+            rec.state = JobState::Interrupted;
+            rec.finished_unix_ms = Some(now_ms());
+            rec.event(format!(
+                "interrupted: the server that ran it (pid {}) stopped",
+                rec.owner_pid
+            ));
+            self.persist(&rec);
+        }
+        Some(rec)
+    }
+
+    fn disk_records(&self) -> Vec<JobRecord> {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| self.read_disk(&p))
+            .collect()
+    }
+
+    fn insert(
+        &self,
+        rec: JobRecord,
+        cancel: Option<oneshot::Sender<()>>,
+        client: Option<Arc<Client>>,
+    ) {
+        // Live first: a record of this process on disk but not live reads
+        // as left behind by an earlier run.
+        let mut live = self.live.lock().unwrap();
+        self.persist(&rec);
+        live.insert(
+            rec.id.clone(),
+            Live {
+                rec,
+                cancel,
+                client,
+                persisted: Instant::now(),
+            },
+        );
+        drop(live);
+        self.changed.notify_waiters();
+    }
+
+    /// Changes a job this server runs and saves it.
+    fn update(&self, id: &str, f: impl FnOnce(&mut JobRecord)) {
+        self.touch(id, |r| {
+            f(r);
+            true
+        });
+    }
+
+    /// Changes a job this server runs. `f` says whether the change matters
+    /// now (saved and announced at once); other changes are saved at most
+    /// once per PERSIST_EVERY.
+    fn touch(&self, id: &str, f: impl FnOnce(&mut JobRecord) -> bool) {
+        let mut live = self.live.lock().unwrap();
+        let mut notify = false;
+        if let Some(l) = live.get_mut(id) {
+            notify = f(&mut l.rec);
+            if notify || l.persisted.elapsed() >= PERSIST_EVERY {
+                self.persist(&l.rec);
+                l.persisted = Instant::now();
+            }
+        }
+        drop(live);
+        if notify {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<JobRecord> {
+        if let Some(l) = self.live.lock().unwrap().get(id) {
+            return Some(l.rec.clone());
+        }
+        // Ids name files: refuse anything that would leave the directory.
+        if id.contains(['/', '\\']) || id.contains("..") {
+            return None;
+        }
+        self.read_disk(&self.file_of(id))
+    }
+
+    /// Every job this server or an earlier one recorded, oldest first.
+    pub fn all(&self) -> Vec<JobRecord> {
+        let mut by_id: HashMap<String, JobRecord> = self
+            .disk_records()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        for l in self.live.lock().unwrap().values() {
+            by_id.insert(l.rec.id.clone(), l.rec.clone());
+        }
+        let mut list: Vec<JobRecord> = by_id.into_values().collect();
+        list.sort_by_key(|r| (r.created_unix_ms, r.id.clone()));
+        list
+    }
+
+    /// Ids of the jobs this server is running now.
+    pub fn running(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .live
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|l| l.rec.state == JobState::Running)
+            .map(|l| l.rec.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The job once it has an event after `since` or has finished, or as it
+    /// is when `wait_ms` runs out.
+    pub async fn wait(&self, id: &str, since: u64, wait_ms: u64) -> anyhow::Result<JobRecord> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let rec = self
+                .get(id)
+                .with_context(|| format!("unknown job '{id}'"))?;
+            if rec.state != JobState::Running
+                || rec.last_event > since
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(rec);
+            }
+            // Jobs of another server change on disk only: look again now and then.
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+
+    /// Stops a running job of this server.
+    pub async fn cancel(&self, id: &str) -> anyhow::Result<(String, Value)> {
+        let (sender, client, rec) = {
+            let mut live = self.live.lock().unwrap();
+            match live.get_mut(id) {
+                Some(l) if l.rec.state == JobState::Running => {
+                    (l.cancel.take(), l.client.clone(), l.rec.clone())
+                }
+                Some(l) => {
+                    return Ok((
+                        format!(
+                            "{} job {id} is already {}.",
+                            capitalized(l.rec.kind.as_str()),
+                            l.rec.state.as_str()
+                        ),
+                        l.rec.to_json(None),
+                    ));
+                }
+                None => {
+                    let rec = self
+                        .get(id)
+                        .with_context(|| format!("unknown job '{id}'"))?;
+                    if rec.state == JobState::Running {
+                        bail!(
+                            "job {id} belongs to another server (pid {}); cancel it there",
+                            rec.owner_pid
+                        );
+                    }
+                    return Ok((
+                        format!(
+                            "{} job {id} is already {}.",
+                            capitalized(rec.kind.as_str()),
+                            rec.state.as_str()
+                        ),
+                        rec.to_json(None),
+                    ));
+                }
+            }
+        };
+        if rec.kind == JobKind::Save {
+            // The save runs inside Blender: it can be withdrawn while it waits.
+            let (Some(client), Some(bridge_id)) = (client, rec.bridge_id.clone()) else {
+                bail!("job {id} cannot be reached any more");
+            };
+            let reply = client
+                .call(
+                    Op::Deferred(DeferredArgs {
+                        id: bridge_id,
+                        cancel: true,
+                    }),
+                    None,
+                )
+                .await;
+            match reply {
+                Ok(r) if r.data.as_ref().is_some_and(|d| d["state"] == "cancelled") => {
+                    self.finish(id, JobState::Cancelled, None, "cancelled before it started");
+                }
+                Ok(_) => bail!("the save of job {id} has already started and cannot be stopped"),
+                Err(CallError::Failed(f)) => bail!("{}", f.message),
+                Err(CallError::Transport(m)) => bail!("{m}"),
+            }
+        } else if let Some(tx) = sender {
+            let _ = tx.send(());
+            // The supervisor finishes the record once the worker is gone;
+            // report the outcome now already.
+            self.update(id, |r| r.state = JobState::Cancelled);
+        }
+        let rec = self
+            .get(id)
+            .with_context(|| format!("unknown job '{id}'"))?;
+        Ok((
+            format!("Cancelled {} job {id}.", rec.kind.as_str()),
+            rec.to_json(None),
+        ))
+    }
+
+    /// Marks a job finished: state, error, timing, snapshot clean-up.
+    fn finish(&self, id: &str, state: JobState, error: Option<Value>, message: &str) {
+        self.update(id, |r| {
+            // A finished job stays as it ended, except that a cancel wins
+            // over the failure of a status poll that raced with it.
+            if r.finished_unix_ms.is_some() {
+                if state != JobState::Cancelled {
+                    return;
+                }
+                r.error = None;
+            }
+            r.state = state;
+            r.finished_unix_ms = Some(now_ms());
+            if error.is_some() {
+                r.error = error;
+            }
+            r.event(format!("{}: {message}", state.as_str()));
+            // Only a failed or interrupted job may be resumed.
+            if state != JobState::Failed
+                && let Some(s) = r.snapshot.take()
+            {
+                let _ = std::fs::remove_file(s);
+            }
+        });
+    }
+
+    /// Records the files a job wrote as artifacts: `files` with the hashes
+    /// already known, else its outputs (the first with `sha_of_first`).
+    fn record_outputs(
+        &self,
+        id: &str,
+        files: Option<Vec<(String, Option<String>)>>,
+        sha_of_first: Option<String>,
+    ) {
+        let Some(rec) = self.get(id) else { return };
+        let files = files.unwrap_or_else(|| {
+            rec.outputs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), (i == 0).then(|| sha_of_first.clone()).flatten()))
+                .collect()
+        });
+        let mut ids = Vec::new();
+        for (path, sha) in files {
+            if let Some(a) = self.artifacts.record(
+                rec.kind.as_str(),
+                &path,
+                sha,
+                rec.source_revision,
+                Some(id),
+                None,
+            ) {
+                ids.push(a.id);
+            }
+        }
+        let first_size = rec
+            .output
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        self.update(id, |r| {
+            r.artifacts = ids;
+            if r.size_bytes.is_none() {
+                r.size_bytes = first_size;
+            }
+        });
+    }
+
+    /// Starts supervising a spawned worker. `interpret` turns its exit into
+    /// the final state; it runs on a blocking thread and may read files.
+    fn supervise(
+        self: &Arc<Self>,
+        id: String,
+        mut child: tokio::process::Child,
+        mut cancel_rx: oneshot::Receiver<()>,
+        interpret: Interpret,
+    ) {
+        let jobs = Arc::clone(self);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        tokio::spawn(async move {
+            let result = Arc::new(Mutex::new(None::<Value>));
+            let probe = Arc::new(Mutex::new(None::<Value>));
+            let reader = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
+                let (jobs, id) = (Arc::clone(&jobs), id.clone());
+                let (result, probe) = (Arc::clone(&result), Arc::clone(&probe));
+                stream.map(|s| {
+                    tokio::spawn(async move {
+                        // Byte lines decoded lossily: a log line that is not
+                        // UTF-8 must not stop the reading (and the worker).
+                        let mut reader = BufReader::new(s);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let line = String::from_utf8_lossy(&buf)
+                                .trim_end_matches(['\n', '\r'])
+                                .to_string();
+                            if let Some(p) = line.strip_prefix("BMCP_PROGRESS ") {
+                                if let Ok(p) = serde_json::from_str::<Progress>(p) {
+                                    jobs.update(&id, |r| {
+                                        r.event(format!(
+                                            "progress {}/{} {}",
+                                            p.done, p.total, p.unit
+                                        ));
+                                        r.progress = p;
+                                    });
+                                }
+                                continue;
+                            }
+                            if let Some(r) = line.strip_prefix("BMCP_RESULT ") {
+                                *result.lock().unwrap() = serde_json::from_str(r).ok();
+                                continue;
+                            }
+                            if let Some(r) = line.strip_prefix("BMCP_VALIDATE ") {
+                                *probe.lock().unwrap() = serde_json::from_str(r).ok();
+                                continue;
+                            }
+                            jobs.touch(&id, |r| {
+                                let before = r.last_event;
+                                if r.kind == JobKind::Render && r.apply_line(&line) {
+                                    return r.last_event != before;
+                                }
+                                if r.log_tail.len() >= 40 {
+                                    r.log_tail.remove(0);
+                                }
+                                r.log_tail.push(line);
+                                false
+                            });
+                        }
+                    })
+                })
+            };
+            let t_out = reader(stdout.map(|s| Box::new(s) as _));
+            let t_err = reader(stderr.map(|s| Box::new(s) as _));
+            let mut cancelled = false;
+            let status = tokio::select! {
+                _ = &mut cancel_rx => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                }
+                res = child.wait() => res.ok()
+            };
+            if let Some(h) = t_out {
+                let _ = h.await;
+            }
+            if let Some(h) = t_err {
+                let _ = h.await;
+            }
+            jobs.update(&id, |r| {
+                r.exit_code = status.and_then(|s| s.code());
+            });
+            let exit = Exit {
+                cancelled,
+                status,
+                result: result.lock().unwrap().take(),
+                probe: probe.lock().unwrap().take(),
+            };
+            let j2 = Arc::clone(&jobs);
+            let _ = tokio::task::spawn_blocking(move || interpret(&j2, &id, exit)).await;
+        });
+    }
+
+    fn worker_command(
+        blender: &Path,
+        file: Option<&Path>,
+        factory: bool,
+        script: &str,
+    ) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(blender);
+        cmd.arg("--background");
+        if factory {
+            cmd.arg("--factory-startup");
+        }
+        if let Some(f) = file {
+            cmd.arg(f);
+        }
+        cmd.args(["--python-exit-code", "1", "--python-expr"])
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    /// Starts a render worker on `checkpoint` (a snapshot of the scene).
+    /// `args` has its output resolved and `plan` is what the editing Blender
+    /// planned (cells and outputs). A resumed job runs with skip_existing,
+    /// so cells whose output already checks out are not rendered again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_render(
         self: &Arc<Self>,
         id: String,
         blender_explicit: Option<&Path>,
@@ -493,15 +1403,19 @@ impl RenderJobs {
         checkpoint: PathBuf,
         a: &RenderArgs,
         plan: &Value,
+        source_revision: Option<u64>,
+        resumed_from: Option<&JobRecord>,
     ) -> anyhow::Result<Value> {
-        let mut checkpoint_guard = CheckpointGuard(Some(checkpoint.clone()));
+        // A resumed job's snapshot goes back to the old job if this one fails to start.
+        let mut checkpoint_guard =
+            SnapshotGuard(resumed_from.is_none().then(|| checkpoint.clone()));
         let blender = find_blender(blender_explicit)?;
         let module_dir = crate::sessions::runtime_bridge_dir()?;
-        let output = PathBuf::from(a.output.as_deref().unwrap_or_default());
+        let output = a.output.clone().unwrap_or_default();
         let output_dir = plan["output_dir"].as_str().map(String::from);
         let dir = match &output_dir {
             Some(d) => Some(PathBuf::from(d)),
-            None => output
+            None => Path::new(&output)
                 .parent()
                 .filter(|d| !d.as_os_str().is_empty())
                 .map(Path::to_path_buf),
@@ -515,6 +1429,11 @@ impl RenderJobs {
         let mut run = a.clone();
         run.action = bmcp_proto::RenderAction::Run;
         run.preview_size = Some(0);
+        // The worker's scene is the snapshot: the guard was for the editing one.
+        run.guard = Guard::default();
+        if resumed_from.is_some() {
+            run.skip_existing = true;
+        }
         let args_lit = serde_json::to_string(&serde_json::to_string(&run)?)?;
         let preview_lit = serde_json::to_string(&preview_dir.to_string_lossy().replace('\\', "/"))?;
         let script = worker_script(&module_dir, &args_lit, &preview_lit)?;
@@ -533,10 +1452,11 @@ impl RenderJobs {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawning background render worker {}", blender.display()))?;
-        // From here the supervisor task deletes the checkpoint when the worker ends.
+        // From here the job owns the checkpoint: kept while it may be
+        // resumed, deleted when it ends otherwise.
         checkpoint_guard.0 = None;
         preview_guard.0 = None;
 
@@ -555,156 +1475,502 @@ impl RenderJobs {
                     .collect()
             })
             .unwrap_or_default();
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        let rec = JobRecord {
-            id: id.clone(),
-            state: JobState::Running,
-            frames: a.frames,
-            message: None,
-            warnings: plan["warnings"]
-                .as_array()
-                .map(|w| {
-                    w.iter()
-                        .filter_map(|w| w.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            output: match (&output_dir, cells.as_slice()) {
-                (Some(d), _) => PathBuf::from(d),
-                (None, [one]) => one.output.as_deref().map(PathBuf::from).unwrap_or(output),
-                _ => output,
-            },
-            engine: plan["engine"]
-                .as_str()
-                .map(String::from)
-                .or(a.engine.clone()),
-            samples: a.samples,
-            resolution: a.resolution,
-            camera: a.camera.clone(),
-            started: Instant::now(),
-            elapsed_s: None,
-            size_bytes: None,
-            exit_code: None,
-            log_tail: Vec::new(),
-            cells,
-            output_dir,
-            error: None,
-            result: None,
-            cancel_tx: Some(cancel_tx),
-        };
-        let initial = rec.to_json();
-        self.jobs.lock().unwrap().insert(id.clone(), rec);
+        let mut rec = JobRecord::with_id(id.clone(), JobKind::Render, serde_json::to_value(a)?);
+        rec.frames = a.frames;
+        rec.warnings = plan["warnings"]
+            .as_array()
+            .map(|w| {
+                w.iter()
+                    .filter_map(|w| w.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        rec.output = Some(match (&output_dir, cells.as_slice()) {
+            (Some(d), _) => d.clone(),
+            (None, [one]) => one.output.clone().unwrap_or(output),
+            _ => output,
+        });
+        rec.outputs = cells.iter().filter_map(|c| c.output.clone()).collect();
+        rec.engine = plan["engine"]
+            .as_str()
+            .map(String::from)
+            .or(a.engine.clone());
+        rec.samples = a.samples;
+        rec.resolution = a.resolution;
+        rec.camera = a.camera.clone();
+        rec.cells = cells;
+        rec.output_dir = output_dir;
+        rec.source_revision = source_revision;
+        rec.snapshot = Some(checkpoint.to_string_lossy().into_owned());
+        rec.sync_cell_progress();
+        if let Some(old) = resumed_from {
+            rec.resumed_from = Some(old.id.clone());
+            rec.event(format!(
+                "resumed from {}: cells whose output checks out are skipped",
+                old.id
+            ));
+        }
+        rec.event("started");
+        let initial = rec.to_json(None);
+        let (tx, rx) = oneshot::channel::<()>();
+        self.insert(rec, Some(tx), None);
 
-        let jobs = Arc::clone(self);
-        let job_id = id.clone();
-        let preview_dir = preview_dir.clone();
         let planned_outputs: Vec<String> = initial["cells"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|c| c["output"].as_str().map(String::from))
             .collect();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        tokio::spawn(async move {
-            let reader = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
-                let jobs = Arc::clone(&jobs);
-                let job_id = job_id.clone();
-                stream.map(|s| {
-                    tokio::spawn(async move {
-                        // Byte lines decoded lossily: a log line that is not
-                        // UTF-8 must not stop the reading (and the worker).
-                        let mut reader = BufReader::new(s);
-                        let mut buf = Vec::new();
-                        loop {
-                            buf.clear();
-                            match reader.read_until(b'\n', &mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                            let line = String::from_utf8_lossy(&buf)
-                                .trim_end_matches(['\n', '\r'])
-                                .to_string();
-                            let mut map = jobs.jobs.lock().unwrap();
-                            let Some(job) = map.get_mut(&job_id) else {
-                                continue;
-                            };
-                            if !job.apply_line(&line) {
-                                if job.log_tail.len() >= 40 {
-                                    job.log_tail.remove(0);
-                                }
-                                job.log_tail.push(line);
-                            }
+        self.supervise(
+            id,
+            child,
+            rx,
+            Box::new(move |jobs, id, exit| {
+                let mut state = JobState::Failed;
+                let mut files = Vec::new();
+                jobs.update(id, |r| {
+                    // A cancel that raced the worker's exit still counts.
+                    let cancelled = exit.cancelled || r.state == JobState::Cancelled;
+                    state = r.settle_cells(cancelled, exit.status.is_some_and(|s| s.success()));
+                    // A killed or failed worker leaves temporary files and
+                    // previews of cells that did not finish.
+                    if state != JobState::Succeeded {
+                        for output in &planned_outputs {
+                            files::remove_parts(output);
                         }
-                    })
-                })
-            };
-            let t_out = reader(stdout.map(|s| Box::new(s) as _));
-            let t_err = reader(stderr.map(|s| Box::new(s) as _));
-
-            let mut cancelled = false;
-            let status = tokio::select! {
-                _ = &mut cancel_rx => {
-                    cancelled = true;
-                    let _ = child.kill().await;
-                    child.wait().await.ok()
-                }
-                res = child.wait() => res.ok()
-            };
-            if let Some(h) = t_out {
-                let _ = h.await;
-            }
-            if let Some(h) = t_err {
-                let _ = h.await;
-            }
-            let _ = std::fs::remove_file(&checkpoint);
-
-            let mut map = jobs.jobs.lock().unwrap();
-            if let Some(job) = map.get_mut(&job_id) {
-                job.elapsed_s = Some(job.started.elapsed().as_secs_f64());
-                job.cancel_tx = None;
-                job.exit_code = status.and_then(|s| s.code());
-                // A cancel that raced the worker's exit still counts.
-                let cancelled = cancelled || job.state == JobState::Cancelled;
-                job.finish(cancelled, status.is_some_and(|s| s.success()));
-                // A killed or failed worker leaves temporary files and
-                // previews of cells that did not finish.
-                if job.state != JobState::Succeeded {
-                    for output in &planned_outputs {
-                        files::remove_parts(output);
                     }
-                }
-                for cell in &mut job.cells {
-                    if !matches!(cell.state.as_str(), "succeeded" | "skipped")
-                        && let Some(p) = cell.preview.take()
-                    {
-                        let _ = std::fs::remove_file(p);
+                    for cell in &mut r.cells {
+                        if !cell.written()
+                            && let Some(p) = cell.preview.take()
+                        {
+                            let _ = std::fs::remove_file(p);
+                        }
                     }
+                    files = r.rendered_files();
+                });
+                // The previews of EXR/TIFF outputs that finished stay: an
+                // empty directory goes.
+                let _ = std::fs::remove_dir(&preview_dir);
+                if !files.is_empty() {
+                    jobs.record_outputs(id, Some(files), None);
                 }
-            }
-            drop(map);
-            // The previews of EXR/TIFF outputs that finished stay: an empty
-            // directory goes.
-            let _ = std::fs::remove_dir(&preview_dir);
-        });
-
+                let error = jobs.get(id).and_then(|r| r.error);
+                let message = match state {
+                    JobState::Succeeded => "rendered".to_string(),
+                    JobState::Cancelled => "cancelled".to_string(),
+                    _ => error
+                        .as_ref()
+                        .and_then(|e| e["message"].as_str())
+                        .unwrap_or("the render failed")
+                        .to_string(),
+                };
+                let error = (state == JobState::Failed).then_some(error).flatten();
+                jobs.finish(id, state, error, &message);
+            }),
+        );
         Ok(initial)
     }
 
-    pub fn status(&self, job_id: Option<&str>) -> anyhow::Result<(String, Value)> {
-        let map = self.jobs.lock().unwrap();
+    /// The plan of a render job to run again: its cells and planned outputs.
+    pub fn plan_of(rec: &JobRecord) -> Value {
+        let cells: Vec<Value> = rec
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({
+                    "camera": c.camera,
+                    "viewpoint": c.viewpoint,
+                    "output": rec.outputs.get(i).or(c.output.as_ref()),
+                })
+            })
+            .collect();
+        json!({
+            "cells": cells,
+            "output_dir": rec.output_dir,
+            "engine": rec.engine,
+            "warnings": rec.warnings,
+        })
+    }
+
+    /// An export or bake run by the bridge library in a worker Blender on a
+    /// snapshot. The scene being edited is not touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_bridge_worker(
+        self: &Arc<Self>,
+        blender_explicit: Option<&Path>,
+        factory_startup: bool,
+        bridge_dir: &Path,
+        snapshot: PathBuf,
+        op: Op,
+        source_revision: Option<u64>,
+        resumed_from: Option<&JobRecord>,
+    ) -> anyhow::Result<Value> {
+        // A resumed job's snapshot goes back to the old job if this one fails to start.
+        let mut guard = SnapshotGuard(resumed_from.is_none().then(|| snapshot.clone()));
+        let blender = find_blender(blender_explicit)?;
+        let (kind, output, unit) = match &op {
+            Op::File(f) => (JobKind::Export, f.path.clone().unwrap_or_default(), "files"),
+            Op::Bake(b) => (
+                JobKind::Bake,
+                b.output.clone().unwrap_or_default(),
+                "images",
+            ),
+            other => bail!("{} cannot run as a background worker", other.name()),
+        };
+        let mut rec = JobRecord::new(kind, serde_json::to_value(&op)?);
+        rec.output = Some(output.clone());
+        rec.outputs = vec![output.clone()];
+        rec.source_revision = source_revision;
+        rec.snapshot = Some(snapshot.to_string_lossy().into_owned());
+        rec.progress = Progress {
+            done: 0,
+            total: 1,
+            unit: unit.into(),
+            ..Default::default()
+        };
+        if let Some(old) = resumed_from {
+            rec.resumed_from = Some(old.id.clone());
+            if output_is_valid(Path::new(&output), old.created_unix_ms) {
+                rec.event(format!(
+                    "resumed from {}: the output is already valid",
+                    old.id
+                ));
+                rec.progress.done = 1;
+                guard.0 = None;
+                let id = rec.id.clone();
+                self.insert(rec, None, None);
+                self.record_outputs(&id, None, None);
+                self.finish(
+                    &id,
+                    JobState::Succeeded,
+                    None,
+                    "the output was already valid",
+                );
+                return Ok(self.get(&id).map(|r| r.to_json(None)).unwrap_or_default());
+            }
+            rec.event(format!("resumed from {}", old.id));
+        }
+        rec.event("started");
+        let op_lit = serde_json::to_string(&serde_json::to_string(&op)?)?;
+        let unit_lit = serde_json::to_string(unit)?;
+        let script = [
+            load_bridge(bridge_dir)?,
+            "import json".to_string(),
+            format!("print('BMCP_PROGRESS ' + json.dumps({{'done': 0, 'total': 1, 'unit': {unit_lit}}}), flush=True)"),
+            format!("r = m.run_once({op_lit})"),
+            "print('BMCP_RESULT ' + r, flush=True)".to_string(),
+            "if json.loads(r).get('ok'):".to_string(),
+            format!("    print('BMCP_PROGRESS ' + json.dumps({{'done': 1, 'total': 1, 'unit': {unit_lit}}}), flush=True)"),
+        ]
+        .join("\n");
+        let child = Self::worker_command(&blender, Some(&snapshot), factory_startup, &script)
+            .spawn()
+            .with_context(|| format!("spawning a background worker {}", blender.display()))?;
+        guard.0 = None;
+        let (tx, rx) = oneshot::channel::<()>();
+        let id = rec.id.clone();
+        let initial = rec.to_json(None);
+        self.insert(rec, Some(tx), None);
+        self.supervise(
+            id,
+            child,
+            rx,
+            Box::new(move |jobs, id, exit| {
+                if exit.cancelled {
+                    jobs.finish(id, JobState::Cancelled, None, "cancelled");
+                    return;
+                }
+                match exit.result {
+                    Some(r) if r["ok"] == true => {
+                        let sha = r["data"]["sha256"].as_str().map(String::from);
+                        jobs.update(id, |rec| {
+                            rec.result = Some(json!({"text": r["text"], "data": r["data"]}));
+                        });
+                        jobs.record_outputs(id, None, sha);
+                        jobs.finish(id, JobState::Succeeded, None, "done");
+                    }
+                    Some(r) => {
+                        let message = r["message"].as_str().unwrap_or("failed").to_string();
+                        let error = json!({"code": r["code"], "message": message});
+                        jobs.finish(id, JobState::Failed, Some(error), &message);
+                    }
+                    None => {
+                        let message = format!(
+                            "the worker exited ({}) without a result",
+                            exit.status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "unknown status".into())
+                        );
+                        let error = json!({"code": "INTERNAL", "message": message});
+                        jobs.finish(id, JobState::Failed, Some(error), &message);
+                    }
+                }
+            }),
+        );
+        Ok(initial)
+    }
+
+    /// Opens a .blend in a fresh factory-default Blender (scripts disabled)
+    /// and checks its size, header and hash: a cold reopen as a job.
+    pub fn start_validate(
+        self: &Arc<Self>,
+        blender_explicit: Option<&Path>,
+        path: &str,
+    ) -> anyhow::Result<Value> {
+        let blender = find_blender(blender_explicit)?;
+        if !Path::new(path).is_file() {
+            bail!("file not found: {path}");
+        }
+        let mut rec = JobRecord::new(JobKind::Validate, json!({"path": path}));
+        rec.output = Some(path.to_string());
+        rec.progress = Progress {
+            done: 0,
+            total: 2,
+            unit: "steps".into(),
+            ..Default::default()
+        };
+        rec.event("started");
+        let mut cmd = Self::worker_command(
+            &blender,
+            Some(Path::new(path)),
+            true,
+            bmcp_proto::COLD_PROBE,
+        );
+        let child = cmd
+            .arg("--disable-autoexec")
+            .spawn()
+            .with_context(|| format!("spawning {}", blender.display()))?;
+        let (tx, rx) = oneshot::channel::<()>();
+        let id = rec.id.clone();
+        let initial = rec.to_json(None);
+        self.insert(rec, Some(tx), None);
+        let path = path.to_string();
+        self.supervise(
+            id,
+            child,
+            rx,
+            Box::new(move |jobs, id, exit| {
+                if exit.cancelled {
+                    jobs.finish(id, JobState::Cancelled, None, "cancelled");
+                    return;
+                }
+                jobs.update(id, |r| {
+                    r.progress.done = 1;
+                    r.event("progress 1/2 steps: reopened");
+                });
+                let header = decode_check(Path::new(&path));
+                let hashed = crate::sha256::file(Path::new(&path));
+                let reopened = exit.status.is_some_and(|s| s.success()) && exit.probe.is_some();
+                let mut data = json!({"path": path, "cold_reopen": exit.probe});
+                if let Ok((size, sha)) = &hashed {
+                    data["size_bytes"] = json!(size);
+                    data["sha256"] = json!(sha);
+                }
+                if let Some(Ok(h)) = &header {
+                    data["header"] = json!(h);
+                }
+                let valid = reopened && matches!(header, Some(Ok(_))) && hashed.is_ok();
+                data["valid"] = json!(valid);
+                jobs.update(id, |r| {
+                    r.progress.done = 2;
+                    r.size_bytes = hashed.as_ref().ok().map(|h| h.0);
+                    r.result = Some(data);
+                });
+                if valid {
+                    jobs.finish(
+                        id,
+                        JobState::Succeeded,
+                        None,
+                        "the file opens and checks out",
+                    );
+                } else {
+                    let message = match (&header, reopened) {
+                        (Some(Err(e)), _) => e.clone(),
+                        (_, false) => "a fresh Blender could not open the file".to_string(),
+                        _ => "the file could not be read".to_string(),
+                    };
+                    let error = json!({"code": "INVALID_ARGUMENT", "message": message});
+                    jobs.finish(id, JobState::Failed, Some(error), &message);
+                }
+            }),
+        );
+        Ok(initial)
+    }
+
+    /// Follows a save_copy the bridge deferred to its next tick, asking it
+    /// for the outcome until there is one.
+    pub fn start_save(
+        self: &Arc<Self>,
+        client: Arc<Client>,
+        bridge_id: String,
+        path: &str,
+        args: &FileArgs,
+        source_revision: Option<u64>,
+    ) -> Value {
+        let mut rec = JobRecord::new(
+            JobKind::Save,
+            serde_json::to_value(args).unwrap_or_default(),
+        );
+        rec.output = Some(path.to_string());
+        rec.outputs = vec![path.to_string()];
+        rec.bridge_id = Some(bridge_id.clone());
+        rec.source_revision = source_revision;
+        rec.progress = Progress {
+            done: 0,
+            total: 1,
+            unit: "files".into(),
+            ..Default::default()
+        };
+        rec.event("queued for the next tick of Blender");
+        let id = rec.id.clone();
+        let initial = rec.to_json(None);
+        self.insert(rec, None, Some(client.clone()));
+        let jobs = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut announced = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if jobs.get(&id).is_none_or(|r| r.state != JobState::Running) {
+                    return;
+                }
+                let reply = client
+                    .call(
+                        Op::Deferred(DeferredArgs {
+                            id: bridge_id.clone(),
+                            cancel: false,
+                        }),
+                        None,
+                    )
+                    .await;
+                let data = match reply {
+                    Ok(r) => r.data.unwrap_or_default(),
+                    Err(e) => {
+                        let message = match e {
+                            CallError::Failed(f) => f.message,
+                            CallError::Transport(m) => {
+                                format!(
+                                    "lost the connection to Blender before the save finished: {m}"
+                                )
+                            }
+                        };
+                        let error = json!({"code": "UNAVAILABLE", "message": message});
+                        jobs.finish(&id, JobState::Failed, Some(error), &message);
+                        return;
+                    }
+                };
+                match data["state"].as_str() {
+                    Some("pending") => {}
+                    Some("running") => {
+                        if !announced {
+                            announced = true;
+                            jobs.update(&id, |r| r.event("saving"));
+                        }
+                    }
+                    Some("succeeded") => {
+                        let result = data["result"].clone();
+                        let sha = result["sha256"].as_str().map(String::from);
+                        jobs.update(&id, |r| {
+                            r.progress.done = 1;
+                            if let Some(rev) = result["source_revision"].as_u64() {
+                                r.source_revision = Some(rev);
+                            }
+                            r.result = Some(result.clone());
+                        });
+                        let jobs2 = Arc::clone(&jobs);
+                        let id2 = id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            jobs2.record_outputs(&id2, None, sha);
+                            jobs2.finish(&id2, JobState::Succeeded, None, "saved");
+                        })
+                        .await;
+                        return;
+                    }
+                    Some("cancelled") => {
+                        jobs.finish(
+                            &id,
+                            JobState::Cancelled,
+                            None,
+                            "cancelled before it started",
+                        );
+                        return;
+                    }
+                    _ => {
+                        let error = data["error"].clone();
+                        let message = error["message"]
+                            .as_str()
+                            .unwrap_or("the save failed")
+                            .to_string();
+                        jobs.finish(&id, JobState::Failed, Some(error), &message);
+                        return;
+                    }
+                }
+            }
+        });
+        initial
+    }
+
+    /// Takes the snapshot of a failed or interrupted render, export or bake
+    /// job for a new job that runs it again.
+    pub fn take_for_resume(&self, id: &str) -> anyhow::Result<(JobRecord, PathBuf)> {
+        let rec = self
+            .get(id)
+            .with_context(|| format!("unknown job '{id}'"))?;
+        if !matches!(rec.kind, JobKind::Render | JobKind::Export | JobKind::Bake) {
+            bail!(
+                "resume_job runs render, export and bake jobs again; job {id} is a {}",
+                rec.kind.as_str()
+            );
+        }
+        if !matches!(rec.state, JobState::Failed | JobState::Interrupted) {
+            bail!(
+                "only a failed or interrupted job can be resumed; job {id} is {}",
+                rec.state.as_str()
+            );
+        }
+        let snapshot = rec
+            .snapshot
+            .clone()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .with_context(|| {
+                format!("the snapshot of job {id} is gone, so it cannot be resumed")
+            })?;
+        let mut old = rec.clone();
+        old.snapshot = None;
+        old.event("snapshot handed to a resumed job");
+        if let Some(l) = self.live.lock().unwrap().get_mut(id) {
+            l.rec = old.clone();
+        }
+        self.persist(&old);
+        Ok((rec, snapshot))
+    }
+
+    /// Puts a snapshot back on its job when the resumed one could not start.
+    pub fn give_back(&self, rec: &JobRecord, snapshot: &Path) {
+        let mut back = self.get(&rec.id).unwrap_or_else(|| rec.clone());
+        back.snapshot = Some(snapshot.to_string_lossy().into_owned());
+        if let Some(l) = self.live.lock().unwrap().get_mut(&rec.id) {
+            l.rec = back.clone();
+        }
+        self.persist(&back);
+    }
+
+    /// render action=status: one job, or the render jobs of this server.
+    pub fn render_status(&self, job_id: Option<&str>) -> anyhow::Result<(String, Value)> {
         if let Some(id) = job_id {
-            let job = map
+            let job = self
                 .get(id)
+                .filter(|j| j.kind == JobKind::Render)
                 .with_context(|| format!("unknown render job '{id}'"))?;
-            let (done, total, fraction) = job.progress();
+            let (done, total, fraction) = job.cell_progress();
             let mut text = format!(
                 "Job {} | state={} | {done}/{total} cell(s), {:.0}% | elapsed={:.2}s | output={}{}",
                 job.id,
                 job.state.as_str(),
                 fraction * 100.0,
                 job.elapsed(),
-                job.output.display(),
+                job.output.as_deref().unwrap_or("-"),
                 job.size_bytes
                     .map(|b| format!(" ({b} bytes)"))
                     .unwrap_or_default()
@@ -727,48 +1993,35 @@ impl RenderJobs {
                     ));
                 }
             }
-            if let Some(e) = &job.error {
+            if let Some(e) = job.error_message() {
                 text.push_str(&format!("\nError: {e}"));
             }
-            return Ok((text, job.to_json()));
+            return Ok((text, job.to_json(None)));
         }
-        if map.is_empty() {
+        // Earlier servers' jobs are listed by session action=jobs.
+        let list: Vec<JobRecord> = self
+            .all()
+            .into_iter()
+            .filter(|j| j.kind == JobKind::Render && j.owner_pid == std::process::id())
+            .collect();
+        if list.is_empty() {
             return Ok(("No background render jobs.".into(), json!({"jobs": []})));
         }
-        let mut list: Vec<&JobRecord> = map.values().collect();
-        list.sort_by_key(|j| j.started);
         let lines: Vec<String> = list
             .iter()
             .map(|j| {
-                let (done, total, _) = j.progress();
+                let (done, total, _) = j.cell_progress();
                 format!(
                     "{} | {} | {done}/{total} cell(s) | {:.2}s | {}",
                     j.id,
                     j.state.as_str(),
                     j.elapsed(),
-                    j.output.display()
+                    j.output.as_deref().unwrap_or("-")
                 )
             })
             .collect();
-        let arr: Vec<Value> = list.iter().map(|j| j.to_json()).collect();
+        let arr: Vec<Value> = list.iter().map(|j| j.to_json(None)).collect();
         Ok((lines.join("\n"), json!({"jobs": arr})))
-    }
-
-    pub fn cancel(&self, job_id: &str) -> anyhow::Result<(String, Value)> {
-        let mut map = self.jobs.lock().unwrap();
-        let job = map
-            .get_mut(job_id)
-            .with_context(|| format!("unknown render job '{job_id}'"))?;
-        if let Some(tx) = job.cancel_tx.take() {
-            let _ = tx.send(());
-            job.state = JobState::Cancelled;
-            Ok((format!("Cancelled render job {job_id}."), job.to_json()))
-        } else {
-            Ok((
-                format!("Render job {job_id} is already {}.", job.state.as_str()),
-                job.to_json(),
-            ))
-        }
     }
 
     /// The file action=image shows: a cell's output (or its PNG preview
@@ -781,11 +2034,12 @@ impl RenderJobs {
         camera: Option<&str>,
         pass: Option<&str>,
     ) -> anyhow::Result<(PathBuf, Value, Option<String>)> {
-        let map = self.jobs.lock().unwrap();
-        let job = map
+        let job = self
             .get(job_id)
+            .filter(|j| j.kind == JobKind::Render)
             .with_context(|| format!("unknown render job '{job_id}'"))?;
-        let mut data = job.to_json();
+        let mut data = job.to_json(None);
+        let output = PathBuf::from(job.output.clone().unwrap_or_default());
         if job.cells.is_empty() {
             if job.state != JobState::Succeeded {
                 bail!(
@@ -793,13 +2047,13 @@ impl RenderJobs {
                     job.state.as_str()
                 );
             }
-            if !job.output.is_file() {
+            if !output.is_file() {
                 bail!(
                     "render job '{job_id}' output file not found at {}",
-                    job.output.display()
+                    output.display()
                 );
             }
-            return Ok((job.output.clone(), data, None));
+            return Ok((output, data, None));
         }
         let names = || {
             job.cells
@@ -831,7 +2085,7 @@ impl RenderJobs {
                 names()
             ),
         };
-        if !matches!(cell.state.as_str(), "succeeded" | "skipped") {
+        if !cell.written() {
             if job.state == JobState::Running {
                 bail!(
                     "render job '{job_id}' is still running (cell {} is {})",
@@ -928,40 +2182,45 @@ impl RenderJobs {
     }
 }
 
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bmcp_jobs_{tag}_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn registry(dir: &Path) -> Arc<Jobs> {
+        Jobs::open(dir.join("jobs"), Artifacts::open(dir.join("artifacts")))
+    }
+
     fn job(cells: &[&str]) -> JobRecord {
-        JobRecord {
-            id: "render-1-1".into(),
-            state: JobState::Running,
-            output: PathBuf::from("/tmp/out"),
-            engine: Some("CYCLES".into()),
-            samples: None,
-            resolution: None,
-            camera: None,
-            started: Instant::now(),
-            elapsed_s: None,
-            size_bytes: None,
-            exit_code: None,
-            log_tail: Vec::new(),
-            frames: None,
-            message: None,
-            warnings: Vec::new(),
-            cells: cells
-                .iter()
-                .map(|c| Cell {
-                    camera: c.to_string(),
-                    state: "pending".into(),
-                    ..Default::default()
-                })
-                .collect(),
-            output_dir: Some("/tmp/out".into()),
-            error: None,
-            result: None,
-            cancel_tx: None,
-        }
+        let mut j = JobRecord::with_id("render-1-1".into(), JobKind::Render, json!({}));
+        j.output = Some("/tmp/out".into());
+        j.engine = Some("CYCLES".into());
+        j.output_dir = Some("/tmp/out".into());
+        j.cells = cells
+            .iter()
+            .map(|c| Cell {
+                camera: c.to_string(),
+                state: "pending".into(),
+                ..Default::default()
+            })
+            .collect();
+        j
     }
 
     #[test]
@@ -975,15 +2234,15 @@ mod tests {
             "00:00.62  render           | Fra: 1 | Remaining: 00:00.14 | Mem: 3M | Sample 32/128"
         ));
         assert_eq!(j.cells[0].fraction, 0.25);
-        assert_eq!(j.progress(), (0, 2, 0.125));
-        let status = j.to_json();
+        assert_eq!(j.cell_progress(), (0, 2, 0.125));
+        let status = j.to_json(None);
         assert_eq!(
             status["running"],
             json!({"camera": "CamA", "fraction": 0.25})
         );
         assert_eq!(
             status["progress"],
-            json!({"done": 0, "total": 2, "fraction": 0.125})
+            json!({"done": 0, "total": 2, "unit": "cells", "fraction": 0.125})
         );
 
         j.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"succeeded","output":"/tmp/out/CamA.png","bytes":1234,"sha256":"ab","elapsed_s":1.5,"files":[{"kind":"pass","pass":"z","path":"/tmp/out/CamA_z.png"}]}"#);
@@ -997,15 +2256,33 @@ mod tests {
             r#"partial log BMCP_EVENT {"event":"cell","index":0,"state":"succeeded"}"#
         ));
         assert_eq!(k.cells[0].state, "succeeded");
-        assert_eq!(j.progress(), (2, 2, 1.0));
-        j.finish(false, true);
-        assert_eq!(j.state, JobState::Succeeded);
-        let s = j.to_json();
+        assert_eq!(j.cell_progress(), (2, 2, 1.0));
+        assert_eq!(j.settle_cells(false, true), JobState::Succeeded);
+        let s = j.to_json(None);
         assert_eq!(s["cells"][0]["sha256"], "ab");
         assert_eq!(s["cells"][0]["elapsed_s"], 1.5);
         assert_eq!(s["cells"][1]["state"], "skipped");
         assert_eq!(s["legend"]["object_index"]["1"], "Cube");
         assert!(s["running"].is_null());
+        // Each change of a cell is a numbered event; the files it wrote
+        // become artifacts with the hashes the worker computed.
+        let events: Vec<&str> = j.events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            events,
+            [
+                "cell CamA: running",
+                "cell CamA: succeeded -> /tmp/out/CamA.png",
+                "cell CamB: skipped -> /tmp/out/CamB.png"
+            ]
+        );
+        assert_eq!(
+            j.rendered_files(),
+            vec![
+                ("/tmp/out/CamA.png".to_string(), Some("ab".to_string())),
+                ("/tmp/out/CamA_z.png".to_string(), None),
+                ("/tmp/out/CamB.png".to_string(), Some("cd".to_string())),
+            ]
+        );
     }
 
     #[test]
@@ -1015,31 +2292,28 @@ mod tests {
             r#"BMCP_EVENT {"event":"cell","index":0,"state":"succeeded","output":"/x/A.png"}"#,
         );
         j.apply_line(r#"BMCP_EVENT {"event":"error","message":"RuntimeError: boom"}"#);
-        j.finish(false, false);
-        assert_eq!(j.state, JobState::Failed);
+        assert_eq!(j.settle_cells(false, false), JobState::Failed);
         assert_eq!(j.cells[1].state, "failed");
         assert_eq!(j.cells[1].error.as_deref(), Some("RuntimeError: boom"));
+        assert_eq!(j.error_message(), Some("RuntimeError: boom"));
 
         let mut c = job(&["A"]);
         c.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"running"}"#);
-        c.finish(true, false);
-        assert_eq!(
-            (c.state, c.cells[0].state.as_str()),
-            (JobState::Cancelled, "cancelled")
-        );
+        assert_eq!(c.settle_cells(true, false), JobState::Cancelled);
+        assert_eq!(c.cells[0].state, "cancelled");
 
         // A worker that exits 0 with a failed cell is a failed job.
         let mut f = job(&["A"]);
         f.apply_line(
             r#"BMCP_EVENT {"event":"cell","index":0,"state":"failed","error":"no camera"}"#,
         );
-        f.finish(false, true);
-        assert_eq!(f.state, JobState::Failed);
+        assert_eq!(f.settle_cells(false, true), JobState::Failed);
+        assert_eq!(f.events[0].message, "cell A: failed (no camera)");
 
         // A worker that dies without a word still explains itself.
         let mut d = job(&["A"]);
         d.exit_code = Some(255);
-        d.finish(false, false);
+        d.settle_cells(false, false);
         assert_eq!(
             d.cells[0].error.as_deref(),
             Some("the render worker exited with code 255; see log_tail")
@@ -1101,13 +2375,20 @@ mod tests {
         );
         j.apply_line("Fra: 3 | Mem: 3M | Sample 16/64");
         assert_eq!(j.cells[0].fraction, 0.5625);
-        let s = j.to_json();
+        let s = j.to_json(None);
         assert_eq!(s["cells"][0]["frames"], json!({"done": 2, "total": 4}));
         assert_eq!(s["progress"]["fraction"], json!(0.563));
         j.apply_line(r#"BMCP_EVENT {"event":"progress","fraction":0.5,"message":"frame 3 (2/4)"}"#);
-        assert_eq!(j.to_json()["progress"]["message"], "frame 3 (2/4)");
+        assert_eq!(j.to_json(None)["progress"]["message"], "frame 3 (2/4)");
         j.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"succeeded"}"#);
-        assert_eq!(j.progress(), (1, 1, 1.0));
+        assert_eq!(j.cell_progress(), (1, 1, 1.0));
+        let frames: Vec<&str> = j
+            .events
+            .iter()
+            .map(|e| e.message.as_str())
+            .filter(|m| m.contains("frame"))
+            .collect();
+        assert_eq!(frames, ["cell Cam: frame 0/4", "cell Cam: frame 2/4"]);
 
         // A single cell without frame counts follows the progress event.
         let mut k = job(&["Cam"]);
@@ -1128,7 +2409,7 @@ mod tests {
         j.apply_line(
             r#"BMCP_EVENT {"event":"cell","index":1,"state":"succeeded","warnings":["pass mist is not in the render result"]}"#,
         );
-        let s = j.to_json();
+        let s = j.to_json(None);
         assert_eq!(
             s["warnings"],
             json!([
@@ -1141,13 +2422,12 @@ mod tests {
             json!(["pass mist is not in the render result"])
         );
         assert!(s["cells"][0].get("warnings").is_none());
-        assert!(job(&["A"]).to_json().get("warnings").is_none());
+        assert!(job(&["A"]).to_json(None).get("warnings").is_none());
     }
 
     #[test]
     fn image_of_an_animation_job_is_its_first_frame() {
-        let dir = std::env::temp_dir().join(format!("bmcp_frames_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("frames");
         for n in [
             "Cam_0003.png",
             "Cam_0002.png",
@@ -1162,24 +2442,56 @@ mod tests {
         j.cells[0].output = Some(pattern.clone());
         j.cells[0].state = "succeeded".into();
         j.state = JobState::Succeeded;
-        let jobs = RenderJobs::new();
-        jobs.jobs.lock().unwrap().insert(j.id.clone(), j);
+        // Every frame of the range on disk is an output.
+        assert_eq!(
+            frame_files(&pattern, j.frames),
+            vec![
+                dir.join("Cam_0002.png").to_string_lossy().into_owned(),
+                dir.join("Cam_0003.png").to_string_lossy().into_owned()
+            ]
+        );
+        let jobs = registry(&dir);
+        jobs.insert(j, None, None);
         let (path, data, sha) = jobs.output_for_image("render-1-1", None, None).unwrap();
         assert_eq!(path, dir.join("Cam_0002.png"));
         assert_eq!(data["source"], json!(path.to_string_lossy()));
         assert_eq!(sha, None);
         // A frame outside the rendered range is not the first one.
-        jobs.jobs
-            .lock()
-            .unwrap()
-            .get_mut("render-1-1")
-            .unwrap()
-            .frames = Some([3, 4, 1]);
+        jobs.update("render-1-1", |r| r.frames = Some([3, 4, 1]));
         let (path, _, _) = jobs.output_for_image("render-1-1", None, None).unwrap();
         assert_eq!(path, dir.join("Cam_0003.png"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        for n in ["Cam_0003.png", "Cam_0002.png"] {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
         let e = jobs.output_for_image("render-1-1", None, None).unwrap_err();
         assert!(e.to_string().contains("no frame on disk"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frames_listed_as_output_and_files_are_recorded_once() {
+        let dir = temp_dir("frames_once");
+        let names = ["Cam_0001.png", "Cam_0002.png"];
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let mut j = job(&["Cam"]);
+        j.frames = Some([1, 2, 1]);
+        j.cells[0].output = Some(format!("{}/Cam_####", dir.display()));
+        j.cells[0].state = "succeeded".into();
+        j.cells[0].files = names
+            .iter()
+            .map(|n| json!({"path": dir.join(n).to_string_lossy(), "sha256": n}))
+            .chain([json!({"path": dir.join("Cam_0001_z.png").to_string_lossy()})])
+            .collect();
+        let files = j.rendered_files();
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        // The hash the worker gave is kept for a frame first seen without one.
+        assert_eq!(files[0].1.as_deref(), Some("Cam_0001.png"));
+        assert_eq!(files[1].1.as_deref(), Some("Cam_0002.png"));
+        assert_eq!(files[2].1, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1204,17 +2516,185 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_guard_removes_the_file_unless_disarmed() {
-        let dir = std::env::temp_dir().join(format!("bmcp_guard_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn snapshot_guard_removes_the_file_unless_disarmed() {
+        let dir = temp_dir("guard");
         let (gone, kept) = (dir.join("gone.blend"), dir.join("kept.blend"));
         std::fs::write(&gone, b"x").unwrap();
         std::fs::write(&kept, b"x").unwrap();
-        drop(CheckpointGuard(Some(gone.clone())));
-        let mut disarmed = CheckpointGuard(Some(kept.clone()));
+        drop(SnapshotGuard(Some(gone.clone())));
+        let mut disarmed = SnapshotGuard(Some(kept.clone()));
         disarmed.0 = None;
         drop(disarmed);
         assert!(!gone.exists() && kept.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_round_trip_through_disk_with_events_and_progress() {
+        let dir = temp_dir("roundtrip");
+        let jobs = registry(&dir);
+        let mut rec = JobRecord::new(JobKind::Export, json!({"File": {"path": "a.glb"}}));
+        rec.output = Some("a.glb".into());
+        rec.progress = Progress {
+            done: 0,
+            total: 1,
+            unit: "files".into(),
+            ..Default::default()
+        };
+        rec.event("started");
+        let id = rec.id.clone();
+        jobs.insert(rec, None, None);
+        jobs.update(&id, |r| {
+            r.progress.done = 1;
+            r.event("progress 1/1 files");
+        });
+        jobs.finish(&id, JobState::Succeeded, None, "done");
+        // A second registry on the same directory (a restarted server).
+        let again = registry(&dir);
+        let back = again.get(&id).expect("persisted");
+        assert_eq!(back, jobs.get(&id).unwrap());
+        assert_eq!(back.state, JobState::Succeeded);
+        assert_eq!(back.progress.done, 1);
+        assert_eq!(back.last_event, 3);
+        let v = back.to_json(Some(1));
+        let seqs: Vec<u64> = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
+        assert_eq!(v["kind"], "export");
+        assert_eq!(
+            v["progress"],
+            json!({"done": 1, "total": 1, "unit": "files"})
+        );
+        assert!(v.get("engine").is_none() && v.get("cells").is_none());
+        assert!(v.get("events").is_some() && back.to_json(None).get("events").is_none());
+        assert_eq!(again.all().len(), 1);
+        // A render record with its cells survives a restart as well.
+        let mut r = job(&["A"]);
+        r.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"running"}"#);
+        r.state = JobState::Failed;
+        again.persist(&r);
+        let back = registry(&dir).get("render-1-1").unwrap();
+        assert_eq!(back.cells, r.cells);
+        let plan = Jobs::plan_of(&back);
+        assert_eq!(plan["cells"][0]["camera"], "A");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn running_jobs_of_a_stopped_server_become_interrupted() {
+        let dir = temp_dir("restart");
+        let jobs = registry(&dir);
+        let snap = dir.join("snap.blend");
+        std::fs::write(&snap, b"BLENDER-v500").unwrap();
+        // One left running by a server that is gone, one by this very
+        // process in an earlier life of the registry.
+        let mut dead = JobRecord::new(JobKind::Render, json!({}));
+        dead.owner_pid = u32::MAX - 7;
+        dead.snapshot = Some(snap.to_string_lossy().into_owned());
+        let mut mine = JobRecord::new(JobKind::Bake, json!({}));
+        mine.event("started");
+        jobs.persist(&dead);
+        jobs.persist(&mine);
+        let restarted = registry(&dir);
+        for id in [&dead.id, &mine.id] {
+            let r = restarted.get(id).unwrap();
+            assert_eq!(r.state, JobState::Interrupted, "{id}");
+            assert!(r.events.last().unwrap().message.contains("interrupted"));
+            assert!(r.finished_unix_ms.is_some());
+        }
+        // Interrupted with its snapshot: it can be resumed, once.
+        assert_eq!(
+            restarted.get(&dead.id).unwrap().to_json(None)["resumable"],
+            true
+        );
+        let (old, snapshot) = restarted.take_for_resume(&dead.id).unwrap();
+        assert_eq!(old.id, dead.id);
+        assert_eq!(snapshot, snap);
+        assert!(restarted.take_for_resume(&dead.id).is_err());
+        restarted.give_back(&old, &snapshot);
+        assert!(restarted.take_for_resume(&dead.id).is_ok());
+        // Without a snapshot, or the wrong kind or state, it cannot.
+        assert!(restarted.take_for_resume(&mine.id).is_err());
+        let mut ok = JobRecord::new(JobKind::Render, json!({}));
+        ok.state = JobState::Succeeded;
+        restarted.persist(&ok);
+        assert!(restarted.take_for_resume(&ok.id).is_err());
+        assert!(restarted.get("../etc").is_none());
+        // render status lists this server's render jobs only.
+        let (_, listed) = restarted.render_status(None).unwrap();
+        let ids: Vec<&str> = listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["job_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [ok.id.as_str()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_returns_on_a_new_event_or_at_the_deadline() {
+        let dir = temp_dir("wait");
+        let jobs = registry(&dir);
+        let mut rec = JobRecord::new(JobKind::Save, json!({}));
+        rec.event("queued");
+        let id = rec.id.clone();
+        jobs.insert(rec, None, None);
+        let started = std::time::Instant::now();
+        let r = jobs.wait(&id, 1, 200).await.unwrap();
+        assert_eq!(r.state, JobState::Running);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        let (j2, id2) = (Arc::clone(&jobs), id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            j2.update(&id2, |r| r.event("saving"));
+        });
+        let r = jobs.wait(&id, 1, 10_000).await.unwrap();
+        assert_eq!(r.last_event, 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(jobs.wait("nope", 0, 10).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plain_log_lines_are_saved_now_and_then() {
+        let dir = temp_dir("touch");
+        let jobs = registry(&dir);
+        let rec = JobRecord::new(JobKind::Export, json!({}));
+        let id = rec.id.clone();
+        jobs.insert(rec, None, None);
+        jobs.touch(&id, |r| {
+            r.log_tail.push("line".into());
+            false
+        });
+        // In memory at once, on disk later.
+        assert_eq!(jobs.get(&id).unwrap().log_tail, ["line"]);
+        let on_disk: JobRecord =
+            serde_json::from_slice(&std::fs::read(jobs.file_of(&id)).unwrap()).unwrap();
+        assert!(on_disk.log_tail.is_empty());
+        jobs.update(&id, |r| r.event("x"));
+        let on_disk: JobRecord =
+            serde_json::from_slice(&std::fs::read(jobs.file_of(&id)).unwrap()).unwrap();
+        assert_eq!(on_disk.log_tail, ["line"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn outputs_count_as_valid_only_when_fresh_and_readable() {
+        let dir = temp_dir("valid");
+        let png = dir.join("f0001.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .save(&png)
+            .unwrap();
+        assert!(output_is_valid(&png, now_ms() - 5_000));
+        assert!(!output_is_valid(&png, now_ms() + 60_000));
+        std::fs::write(&png, b"\x89PNG truncated").unwrap();
+        assert!(!output_is_valid(&png, 0));
+        assert!(!output_is_valid(&dir.join("missing.png"), 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

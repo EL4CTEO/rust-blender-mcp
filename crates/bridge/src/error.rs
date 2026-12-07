@@ -1,4 +1,4 @@
-use bmcp_proto::{FailKind, Failure, Reply};
+use bmcp_proto::{ErrorCode, FailKind, Failure, Reply};
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 
@@ -29,6 +29,20 @@ pub fn invalid(msg: impl Into<String>) -> OpErr {
 
 pub fn denied(msg: impl Into<String>) -> OpErr {
     OpErr::Fail(Failure::new(FailKind::Denied, msg))
+}
+
+/// Bad arguments with a specific error code.
+pub fn coded(code: ErrorCode, msg: impl Into<String>) -> OpErr {
+    OpErr::Fail(Failure::new(FailKind::Invalid, msg).with_code(code))
+}
+
+pub fn not_found(msg: impl Into<String>) -> OpErr {
+    coded(ErrorCode::NotFound, msg)
+}
+
+/// A file could not be read or written.
+pub fn io_error(msg: impl Into<String>) -> OpErr {
+    coded(ErrorCode::IoError, msg)
 }
 
 /// "TypeName: message" for an exception, without the traceback.

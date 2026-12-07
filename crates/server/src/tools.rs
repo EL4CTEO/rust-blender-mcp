@@ -1,16 +1,18 @@
 //! MCP tool surface. Each tool forwards a typed operation to the bridge and
 //! shapes the reply for the model.
 
+use crate::artifacts::Artifacts;
 use crate::assets::{self, AssetKind};
-use crate::client::{CallError, Progress};
-use crate::jobs::RenderJobs;
+use crate::client::{CallError, Client, Progress};
+use crate::idempotency::{Idempotency, Lookup};
+use crate::jobs::{JobKind, Jobs, MAX_WAIT_MS};
 use crate::sessions::{Sessions, discover};
 use base64::Engine;
 use bmcp_proto::{
-    AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
-    InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs, ModifierArgs, NodesArgs,
-    ObjectArgs, Op, RenderAction, RenderArgs, Reply, SceneArgs, SetArgs, StageArgs, UndoArgs,
-    UvArgs,
+    AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ErrorCode, ExecArgs, FailKind, FileAction,
+    FileArgs, Guard, InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs, ModifierArgs,
+    NodesArgs, ObjectArgs, Op, RenderAction, RenderArgs, Reply, SceneArgs, SetArgs, StageArgs,
+    UndoArgs, UvArgs, app_dir,
 };
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
 use rmcp::model::{
@@ -27,20 +29,50 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
+
+/// The arguments an idempotent call is keyed by, serialized only when the
+/// call carries a request_id.
+fn keyed<T: serde::Serialize>(guard: &Guard, args: &T) -> Option<Value> {
+    guard
+        .request_id
+        .as_ref()
+        .map(|_| serde_json::to_value(args).unwrap_or_default())
+}
+
+/// Calls on their way to Blender: id, tool, since when.
+type InFlight = Arc<Mutex<Vec<(u64, &'static str, Instant)>>>;
 
 #[derive(Clone)]
 pub struct BlenderServer {
     sessions: Arc<Sessions>,
-    jobs: Arc<RenderJobs>,
+    jobs: Arc<Jobs>,
+    idempotency: Arc<Idempotency>,
+    in_flight: InFlight,
     tool_router: ToolRouter<Self>,
 }
 
+/// Removes a call from the in-flight list when it ends, however it ends.
+struct Flight(InFlight, u64);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.0.lock() {
+            list.retain(|(id, ..)| *id != self.1);
+        }
+    }
+}
+
+static NEXT_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SessionAction {
     /// Show running Blender instances and which one is active.
     List,
@@ -50,6 +82,16 @@ pub enum SessionAction {
     Launch,
     /// Shut down a headless instance started by this server.
     Close,
+    /// Whether Blender answers, and the running jobs and calls.
+    Status,
+    /// Background jobs: one (job_id) or all of them.
+    Jobs,
+    /// Stop a running job (job_id).
+    CancelJob,
+    /// Run a failed or interrupted job (job_id) again from its snapshot.
+    ResumeJob,
+    /// Files written through this server: one (artifact_id) or the newest.
+    Artifact,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -67,6 +109,24 @@ pub struct SessionArgs {
     /// For launch: pass --factory-startup to skip user addons and startup file. Default false.
     #[serde(default)]
     pub factory_startup: bool,
+    /// For jobs, cancel_job and resume_job.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// For jobs with job_id: only events numbered above this.
+    #[serde(default)]
+    pub since_event: Option<u64>,
+    /// For jobs with job_id: wait up to this many ms (max 30000) for news.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// For artifact.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    /// For artifact: hash and decode the file again and compare.
+    #[serde(default)]
+    pub verify: bool,
+    /// For jobs and artifact listings: most entries (default 50 and 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -105,8 +165,152 @@ fn text_result(text: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text.into())])
 }
 
+fn data_result(text: impl Into<String>, data: Value) -> CallToolResult {
+    let mut result = text_result(text);
+    result.structured_content = Some(data);
+    result
+}
+
+/// A failed call: the text for the model, and {"error": {code, message}}
+/// for a client that acts on the reason.
+fn error_with(code: ErrorCode, text: impl Into<String>) -> CallToolResult {
+    let text = text.into();
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text.clone())]);
+    result.structured_content = Some(json!({"error": {"code": code.as_str(), "message": text}}));
+    result
+}
+
+/// A failure found by the server itself, its code read from the wording.
 fn error_result(text: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(text.into())])
+    let text = text.into();
+    let code = if text.starts_with("Denied") {
+        ErrorCode::Denied
+    } else {
+        ErrorCode::infer(FailKind::Invalid, &text)
+    };
+    error_with(code, text)
+}
+
+fn read_only_denied() -> CallToolResult {
+    error_with(
+        ErrorCode::Denied,
+        "Denied: the server is in read-only mode.",
+    )
+}
+
+/// The text of a failure from Blender, prefixed by its kind as before.
+fn failure_text(f: &bmcp_proto::Failure) -> String {
+    match f.kind {
+        FailKind::Python => f.message.clone(),
+        FailKind::Denied => format!("Denied: {}", f.message),
+        FailKind::Invalid => format!("Invalid arguments: {}", f.message),
+        FailKind::Cancelled => format!("Cancelled: {}", f.message),
+        FailKind::Internal => format!("Internal error: {}", f.message),
+    }
+}
+
+/// What kind of file a call writes, if any.
+#[derive(Clone, Debug, PartialEq)]
+enum Writes {
+    Render,
+    File(FileAction),
+    Bake,
+    /// What each step of a batch writes, by step index.
+    Batch(Vec<Option<Writes>>),
+}
+
+fn writes_of(op: &Op) -> Option<Writes> {
+    Some(match op {
+        Op::Render(a) if a.action == RenderAction::Run => Writes::Render,
+        Op::File(a) => Writes::File(a.action),
+        Op::Bake(_) => Writes::Bake,
+        Op::Batch(b) => Writes::Batch(
+            b.steps
+                .iter()
+                .map(|s| s.to_op().ok().as_ref().and_then(writes_of))
+                .collect(),
+        ),
+        _ => return None,
+    })
+}
+
+/// A file a reply says was written: kind, path and the hash Blender already
+/// computed.
+type Written = (&'static str, String, Option<String>);
+
+fn written_files(writes: &Writes, data: &Value) -> Vec<Written> {
+    let s = |v: &Value| v.as_str().map(String::from);
+    let mut out = Vec::new();
+    match writes {
+        Writes::Render => {
+            if let Some(p) = s(&data["output"]["path"]) {
+                out.push(("render", p, None));
+            }
+        }
+        Writes::Bake => {
+            if let Some(p) = s(&data["output"]) {
+                out.push(("bake", p, None));
+            }
+        }
+        Writes::File(action) => {
+            let kind = match *action {
+                FileAction::Export => Some("export"),
+                FileAction::Save | FileAction::SaveAs | FileAction::SaveCopy => Some("save"),
+                _ => None,
+            };
+            // A queued background save is recorded by its job once written.
+            if let (Some(kind), Some(p)) = (kind, s(&data["path"]))
+                && data.get("deferred").is_none()
+            {
+                out.push((kind, p, s(&data["sha256"])));
+            }
+            if let Some(p) = s(&data["recovery_copy"]["path"]) {
+                out.push(("recovery", p, None));
+            }
+        }
+        Writes::Batch(steps) => {
+            for step in data["results"].as_array().into_iter().flatten() {
+                let writes = step["index"]
+                    .as_u64()
+                    .and_then(|i| steps.get(i as usize))
+                    .and_then(Option::as_ref);
+                if let (true, Some(w)) = (step["ok"] == true, writes) {
+                    out.extend(written_files(w, &step["data"]));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The reply of a render job that started: its cells and warnings.
+fn render_started(data: Value) -> CallToolResult {
+    let cells = data["cells"].as_array().map_or(0, |c| c.len());
+    let mut text = format!(
+        "Started background render job {} with {cells} cell(s) -> {}. Poll with render(action='status', job_id='{}').",
+        data["job_id"].as_str().unwrap_or(""),
+        data["output"].as_str().unwrap_or(""),
+        data["job_id"].as_str().unwrap_or("")
+    );
+    if cells > 1 {
+        for c in data["cells"].as_array().into_iter().flatten() {
+            text.push_str(&format!(
+                "\n  {} -> {}",
+                c["camera"].as_str().unwrap_or("?"),
+                c["output"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    if let Some(w) = data["warnings"].as_array().filter(|w| !w.is_empty()) {
+        text.push_str(&format!(
+            "\nWarnings: {}",
+            w.iter()
+                .filter_map(|w| w.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    data_result(text, data)
 }
 
 pub fn reply_to_result(reply: Reply) -> CallToolResult {
@@ -170,15 +374,455 @@ impl BlenderServer {
         for route in tool_router.map.values_mut() {
             crate::schema::compact_tool(&mut route.attr);
         }
+        let dir = app_dir();
+        let artifacts = Artifacts::open(dir.join("artifacts"));
         Self {
             sessions,
-            jobs: RenderJobs::new(),
+            jobs: Jobs::open(dir.join("jobs"), artifacts),
+            idempotency: Idempotency::open(dir.join("idempotency")),
+            in_flight: InFlight::default(),
             tool_router,
         }
     }
 
-    /// Runs one operation on the active instance. The error is the tool
-    /// result to hand back as it is.
+    /// Runs `run` at most once per request_id: a retry with the same
+    /// arguments gets the first (successful) reply back.
+    async fn idempotent<F>(
+        &self,
+        tool: &str,
+        args: Option<Value>,
+        guard: Option<&Guard>,
+        run: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: Future<Output = Result<CallToolResult, McpError>>,
+    {
+        let Some(request_id) = guard.and_then(|g| g.request_id.as_deref()) else {
+            return run.await;
+        };
+        if request_id.trim().is_empty() || request_id.len() > 200 {
+            return Ok(error_with(
+                ErrorCode::InvalidArgument,
+                "request_id must be 1 to 200 characters",
+            ));
+        }
+        let args = args.unwrap_or_default();
+        match self.idempotency.lookup(request_id, tool, &args) {
+            Lookup::Busy => Ok(error_with(
+                ErrorCode::Busy,
+                format!(
+                    "a call with request_id '{request_id}' is still running; wait for its reply"
+                ),
+            )),
+            Lookup::Conflict { tool, age_s } => Ok(error_with(
+                ErrorCode::IdempotencyConflict,
+                format!(
+                    "request_id '{request_id}' was used {age_s} s ago for a {tool} call with other arguments. Nothing was run: give a new request_id for a new call."
+                ),
+            )),
+            Lookup::Replay(stored) => match serde_json::from_value::<CallToolResult>(stored) {
+                Ok(mut result) => {
+                    match &mut result.structured_content {
+                        Some(Value::Object(data)) => {
+                            data.insert("replayed".into(), json!(true));
+                        }
+                        None => result.structured_content = Some(json!({"replayed": true})),
+                        Some(_) => {}
+                    }
+                    Ok(result)
+                }
+                Err(_) => Ok(error_with(
+                    ErrorCode::Internal,
+                    format!("the stored reply of request_id '{request_id}' cannot be read"),
+                )),
+            },
+            Lookup::Run(ticket) => {
+                let result = run.await?;
+                if result.is_error != Some(true)
+                    && let Ok(v) = serde_json::to_value(&result)
+                {
+                    ticket.store(&v);
+                }
+                Ok(result)
+            }
+        }
+    }
+
+    /// The active instance, or the error result that explains how to get one.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
+    async fn client(&self) -> Result<Arc<Client>, CallToolResult> {
+        self.sessions.client().await.map_err(|e| {
+            error_with(
+                ErrorCode::Unavailable,
+                if self.sessions.cfg.remote.is_some() {
+                    format!(
+                        "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
+                    )
+                } else {
+                    format!(
+                        "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+                    )
+                },
+            )
+        })
+    }
+
+    /// Sends one operation, without recording what it wrote.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
+    async fn call_raw(&self, op: Op, progress: Option<Progress>) -> Result<Reply, CallToolResult> {
+        let client = self.client().await?;
+        // An older bridge would ignore the guard instead of enforcing it.
+        if op
+            .guard()
+            .is_some_and(|g| g.expected_revision.is_some() || g.expect_count.is_some())
+            && !client.ack.capabilities.iter().any(|c| c == "guards")
+        {
+            return Err(error_with(
+                ErrorCode::Unsupported,
+                format!(
+                    "The Blender bridge (version {}) does not check expected_revision or expect_count. Update the rust-blender-mcp extension or launch a new session.",
+                    client.ack.bridge_version
+                ),
+            ));
+        }
+        let flight = NEXT_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.in_flight
+            .lock()
+            .unwrap()
+            .push((flight, op.name(), Instant::now()));
+        let _flight = Flight(self.in_flight.clone(), flight);
+        let started = Instant::now();
+        match client.call(op, progress).await {
+            Ok(mut reply) => {
+                if let Some(Value::Object(data)) = &mut reply.data
+                    && let Some(Value::Object(t)) = data.get_mut("timings_ms")
+                {
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    t.insert("total".into(), json!((ms * 100.0).round() / 100.0));
+                }
+                Ok(reply)
+            }
+            Err(CallError::Failed(f)) => Err(error_with(f.error_code(), failure_text(&f))),
+            Err(CallError::Transport(msg)) => Err(error_with(
+                ErrorCode::Unavailable,
+                format!("Lost the connection to Blender: {msg}. Call again to reconnect."),
+            )),
+        }
+    }
+
+    /// Records the files a successful call wrote and lists them in its data.
+    async fn record_written(&self, writes: Writes, reply: &mut Reply) {
+        let Some(data) = reply.data.as_mut() else {
+            return;
+        };
+        let files = written_files(&writes, data);
+        if files.is_empty() {
+            return;
+        }
+        let revision = data["revision"].as_u64();
+        let artifacts = self.jobs.artifacts.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            files
+                .into_iter()
+                .filter_map(|(kind, path, sha)| {
+                    artifacts
+                        .record(kind, &path, sha, revision, None, None)
+                        .map(|a| a.id)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if !ids.is_empty()
+            && let Value::Object(map) = data
+        {
+            map.insert("artifacts".into(), json!(ids));
+        }
+    }
+
+    /// Saves a snapshot of the scene for a background worker. The guard's
+    /// expected_revision and expect_count are checked by this save, before
+    /// anything is written.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
+    async fn snapshot(
+        &self,
+        guard: &Guard,
+        objects: Vec<String>,
+    ) -> Result<(PathBuf, Option<u64>), CallToolResult> {
+        let path = self.jobs.snapshot_path();
+        let reply = self
+            .call_raw(
+                Op::File(FileArgs {
+                    action: FileAction::SaveCopy,
+                    path: Some(path.to_string_lossy().replace('\\', "/")),
+                    objects,
+                    guard: Guard {
+                        request_id: None,
+                        ..guard.clone()
+                    },
+                    ..Default::default()
+                }),
+                None,
+            )
+            .await?;
+        let revision = reply.data.as_ref().and_then(|d| d["revision"].as_u64());
+        Ok((path, revision))
+    }
+
+    /// Refuses background work that needs this machine's disk and Blender.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
+    fn local_jobs_only(&self, what: &str) -> Result<(), CallToolResult> {
+        if self.sessions.cfg.remote.is_some() {
+            return Err(error_with(
+                ErrorCode::Unsupported,
+                format!(
+                    "{what} runs a worker Blender on this machine from a snapshot of the scene, which a --connect session cannot share; run it in the foreground instead."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn job_started(kind: &str, data: Value) -> CallToolResult {
+        let id = data["job_id"].as_str().unwrap_or("").to_string();
+        let output = data["output"].as_str().unwrap_or("-").to_string();
+        let done = data["state"] != "running";
+        data_result(
+            if done {
+                format!(
+                    "Background {kind} job {id} -> {output}: {} at once.",
+                    data["state"].as_str().unwrap_or("?")
+                )
+            } else {
+                format!(
+                    "Started background {kind} job {id} -> {output}. Follow it with session(action='jobs', job_id='{id}', wait_ms=...)."
+                )
+            },
+            data,
+        )
+    }
+
+    /// file action=export|validate|save_copy with background=true.
+    async fn file_background(&self, args: FileArgs) -> Result<CallToolResult, McpError> {
+        let read_only = self.sessions.cfg.read_only;
+        Ok(match args.action {
+            FileAction::SaveCopy => {
+                if read_only {
+                    return Ok(read_only_denied());
+                }
+                let client = match self.client().await {
+                    Ok(c) => c,
+                    Err(e) => return Ok(e),
+                };
+                if !client.ack.capabilities.iter().any(|c| c == "deferred") {
+                    return Ok(error_with(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "The Blender bridge (version {}) cannot save in the background. Update the rust-blender-mcp extension or launch a new session.",
+                            client.ack.bridge_version
+                        ),
+                    ));
+                }
+                let reply = match self.call_raw(Op::File(args.clone()), None).await {
+                    Ok(r) => r,
+                    Err(e) => return Ok(e),
+                };
+                let data = reply.data.unwrap_or_default();
+                let (Some(bridge_id), Some(path)) =
+                    (data["deferred"].as_str(), data["path"].as_str())
+                else {
+                    return Ok(error_with(
+                        ErrorCode::Internal,
+                        "Blender did not queue the background save",
+                    ));
+                };
+                let started = self.jobs.start_save(
+                    client,
+                    bridge_id.to_string(),
+                    path,
+                    &args,
+                    data["revision"].as_u64(),
+                );
+                Self::job_started("save", started)
+            }
+            FileAction::Export => {
+                if read_only {
+                    return Ok(read_only_denied());
+                }
+                if let Err(e) = self.local_jobs_only("A background export") {
+                    return Ok(e);
+                }
+                if args.path.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                    return Ok(error_with(
+                        ErrorCode::InvalidArgument,
+                        "export needs a path",
+                    ));
+                }
+                let (snapshot, revision) =
+                    match self.snapshot(&args.guard, args.objects.clone()).await {
+                        Ok(s) => s,
+                        Err(e) => return Ok(e),
+                    };
+                let op = Op::File(FileArgs {
+                    background: false,
+                    guard: Guard::default(),
+                    ..args
+                });
+                self.start_worker(snapshot, op, revision, None).await
+            }
+            FileAction::Validate => {
+                if let Err(e) = self.local_jobs_only("A background validation") {
+                    return Ok(e);
+                }
+                let path = match args.path.clone() {
+                    Some(p) => p,
+                    None => match self.call_raw(Op::File(FileArgs::default()), None).await {
+                        Ok(r) => match r.data.as_ref().and_then(|d| d["path"].as_str()) {
+                            Some(p) => p.to_string(),
+                            None => {
+                                return Ok(error_with(
+                                    ErrorCode::InvalidArgument,
+                                    "the current file has never been saved; give the path of a .blend to validate",
+                                ));
+                            }
+                        },
+                        Err(e) => return Ok(e),
+                    },
+                };
+                if !path.to_lowercase().ends_with(".blend") {
+                    return Ok(error_with(
+                        ErrorCode::InvalidArgument,
+                        "the path must end in .blend",
+                    ));
+                }
+                match self
+                    .jobs
+                    .start_validate(self.sessions.cfg.blender.as_deref(), &path)
+                {
+                    Ok(data) => Self::job_started("validate", data),
+                    Err(e) => error_result(format!("{e:#}")),
+                }
+            }
+            _ => error_with(
+                ErrorCode::InvalidArgument,
+                "background=true applies to save_copy, export and validate",
+            ),
+        })
+    }
+
+    /// Starts an export or bake worker on a snapshot; gives the snapshot
+    /// back to `resumed` when the new job cannot start.
+    async fn start_worker(
+        &self,
+        snapshot: PathBuf,
+        op: Op,
+        revision: Option<u64>,
+        resumed: Option<&crate::jobs::JobRecord>,
+    ) -> CallToolResult {
+        let kind = op.name();
+        let bridge_dir =
+            match tokio::task::spawn_blocking(crate::sessions::runtime_bridge_dir).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => return error_with(ErrorCode::Unsupported, format!("{e:#}")),
+                Err(e) => return error_with(ErrorCode::Internal, e.to_string()),
+            };
+        match self.jobs.start_bridge_worker(
+            self.sessions.cfg.blender.as_deref(),
+            self.sessions.cfg.factory_startup,
+            &bridge_dir,
+            snapshot,
+            op,
+            revision,
+            resumed,
+        ) {
+            Ok(data) => Self::job_started(if kind == "file" { "export" } else { kind }, data),
+            Err(e) => error_result(format!("{e:#}")),
+        }
+    }
+
+    /// render action=start: the editing Blender checks the arguments and
+    /// plans the cells, free space is checked where the outputs go, and a
+    /// worker renders from a snapshot of the scene.
+    async fn render_start(&self, mut args: RenderArgs) -> CallToolResult {
+        // Refused as the blocking render refuses it, before anything
+        // (a checkpoint, a worker) is created.
+        if let Some(frames) = args.frames
+            && let Err(e) = bmcp_proto::render::check_frames(frames)
+        {
+            return error_result(format!("Invalid arguments: {e}"));
+        }
+        let id = crate::jobs::new_id(JobKind::Render);
+        if args.output.is_none() {
+            let base = std::env::temp_dir()
+                .join(format!("bmcp_{id}"))
+                .to_string_lossy()
+                .replace('\\', "/");
+            let (output, format) = bmcp_proto::render::start_defaults(&base, &args);
+            args.output = Some(output);
+            if let Some(f) = format {
+                args.file_format = Some(f.into());
+            }
+        }
+        // The editing Blender checks every argument and lists the cells.
+        let mut plan = match self.call(Op::Render(args.clone())).await {
+            Ok(reply) => reply.data.unwrap_or_default(),
+            Err(e) => return e,
+        };
+        // Outputs come back absolute, for the worker.
+        if let Some(o) = plan["output"].as_str() {
+            args.output = Some(o.to_string());
+        }
+        let (min_gb, min_warning) = crate::jobs::min_free_gb();
+        let mut warnings: Vec<String> = min_warning.into_iter().collect();
+        let free = plan["disk"]["free_bytes"].as_u64();
+        let disk = plan["disk"]["path"].as_str().unwrap_or("").to_string();
+        // Before the checkpoint is written, then with its size.
+        match crate::jobs::admit(free, min_gb, 0, &disk) {
+            Ok(w) => warnings.extend(w),
+            Err(e) => return error_result(e),
+        }
+        let (ckpt, revision) = match self.snapshot(&args.guard, Vec::new()).await {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ckpt_bytes = std::fs::metadata(&ckpt).map(|m| m.len()).unwrap_or(0);
+        if let Err(e) = crate::jobs::admit(free, min_gb, ckpt_bytes, &disk) {
+            let _ = std::fs::remove_file(&ckpt);
+            return error_result(e);
+        }
+        if let Some(planned) = plan["warnings"].as_array() {
+            warnings.extend(planned.iter().filter_map(|w| w.as_str().map(String::from)));
+        }
+        plan["warnings"] = json!(warnings);
+        match self.jobs.start_render(
+            id,
+            self.sessions.cfg.blender.as_deref(),
+            self.sessions.cfg.factory_startup,
+            ckpt,
+            &args,
+            &plan,
+            revision,
+            None,
+        ) {
+            Ok(data) => render_started(data),
+            Err(e) => error_result(format!("{e:#}")),
+        }
+    }
+
+    /// Runs one operation on the active instance and records the files it
+    /// wrote. The error is the tool result to hand back as it is.
     #[allow(
         clippy::result_large_err,
         reason = "the error is the finished tool result, returned as it is"
@@ -197,30 +841,12 @@ impl BlenderServer {
         op: Op,
         progress: Option<Progress>,
     ) -> Result<Reply, CallToolResult> {
-        let client = self.sessions.client().await.map_err(|e| {
-            error_result(if self.sessions.cfg.remote.is_some() {
-                format!(
-                    "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
-                )
-            } else {
-                format!(
-                    "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
-                )
-            })
-        })?;
-        match client.call(op, progress).await {
-            Ok(reply) => Ok(reply),
-            Err(CallError::Failed(f)) => Err(error_result(match f.kind {
-                FailKind::Python => f.message,
-                FailKind::Denied => format!("Denied: {}", f.message),
-                FailKind::Invalid => format!("Invalid arguments: {}", f.message),
-                FailKind::Cancelled => format!("Cancelled: {}", f.message),
-                FailKind::Internal => format!("Internal error: {}", f.message),
-            })),
-            Err(CallError::Transport(msg)) => Err(error_result(format!(
-                "Lost the connection to Blender: {msg}. Call again to reconnect."
-            ))),
+        let writes = writes_of(&op);
+        let mut reply = self.call_raw(op, progress).await?;
+        if let Some(w) = writes {
+            self.record_written(w, &mut reply).await;
         }
+        Ok(reply)
     }
 
     /// Runs an operation whose image blobs become one compressed picture:
@@ -295,10 +921,287 @@ impl BlenderServer {
     }
 
     async fn run(&self, op: Op) -> Result<CallToolResult, McpError> {
-        Ok(match self.call(op).await {
-            Ok(reply) => reply_to_result(reply),
-            Err(e) => e,
+        let guard = op.guard().cloned();
+        let tool = op.name();
+        let args = guard.as_ref().and_then(|g| keyed(g, &op));
+        self.idempotent(tool, args, guard.as_ref(), async move {
+            Ok(match self.call(op).await {
+                Ok(reply) => reply_to_result(reply),
+                Err(e) => e,
+            })
         })
+        .await
+    }
+}
+
+impl BlenderServer {
+    /// What is running now: this server's jobs and the calls on their way
+    /// to Blender.
+    fn busy(&self) -> Value {
+        let jobs = self.jobs.running();
+        let ops: Vec<Value> = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, op, since)| {
+                json!({"op": op, "seconds": (since.elapsed().as_secs_f64() * 100.0).round() / 100.0})
+            })
+            .collect();
+        json!({"busy": !jobs.is_empty() || !ops.is_empty(), "jobs": jobs, "ops_in_flight": ops})
+    }
+
+    async fn session_status(&self, server: Value) -> CallToolResult {
+        let busy = self.busy();
+        let (ready, instance, why) = match self.sessions.client().await {
+            Ok(c) => {
+                // A Blender busy with a long call answers late: that is not ready.
+                let ping =
+                    tokio::time::timeout(Duration::from_secs(2), c.call(Op::Ping, None)).await;
+                let ready = matches!(ping, Ok(Ok(_)));
+                let instance = instance_json(
+                    c.info.pid,
+                    &c.ack.blender_version,
+                    &c.ack.bridge_version,
+                    c.ack.headless,
+                    &c.ack.capabilities,
+                );
+                let why = (!ready).then(|| match ping {
+                    Err(_) => {
+                        "Blender did not answer within 2 s (it is working on a call)".to_string()
+                    }
+                    Ok(Err(CallError::Failed(f))) => f.message,
+                    Ok(Err(CallError::Transport(m))) => m,
+                    Ok(Ok(_)) => String::new(),
+                });
+                (ready, instance, why)
+            }
+            Err(e) => (false, Value::Null, Some(format!("{e:#}"))),
+        };
+        let mut lines = vec![format!(
+            "ready: {}{}",
+            if ready { "yes" } else { "no" },
+            why.as_deref()
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default()
+        )];
+        if let Some(pid) = instance["pid"].as_u64() {
+            lines.push(format!("active: pid {pid}"));
+        }
+        let jobs: Vec<String> = busy["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|j| j.as_str().map(String::from))
+            .collect();
+        lines.push(format!(
+            "running jobs: {}",
+            if jobs.is_empty() {
+                "none".to_string()
+            } else {
+                jobs.join(", ")
+            }
+        ));
+        let ops: Vec<String> = busy["ops_in_flight"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|o| format!("{} ({} s)", o["op"].as_str().unwrap_or("?"), o["seconds"]))
+            .collect();
+        lines.push(format!(
+            "calls in flight: {}",
+            if ops.is_empty() {
+                "none".to_string()
+            } else {
+                ops.join(", ")
+            }
+        ));
+        data_result(
+            lines.join("\n"),
+            json!({
+                "ready": ready,
+                "busy": busy,
+                "instance": instance,
+                "reason": why,
+                "server": server,
+            }),
+        )
+    }
+
+    async fn session_jobs(&self, args: &SessionArgs) -> CallToolResult {
+        let Some(id) = args.job_id.as_deref() else {
+            let mut all = self.jobs.all();
+            let total = all.len();
+            let limit = args.limit.unwrap_or(50).max(1);
+            if all.len() > limit {
+                all.drain(..all.len() - limit);
+            }
+            let text = if all.is_empty() {
+                "No background jobs.".to_string()
+            } else {
+                let mut lines: Vec<String> = all.iter().map(|j| j.line()).collect();
+                if total > all.len() {
+                    lines.insert(0, format!("(the newest {} of {total})", all.len()));
+                }
+                lines.join("\n")
+            };
+            let list: Vec<Value> = all.iter().map(|j| j.to_json(None)).collect();
+            return data_result(
+                text,
+                json!({"jobs": list, "total": total, "running": self.jobs.running()}),
+            );
+        };
+        let current = match self.jobs.get(id) {
+            Some(r) => r,
+            None => return error_with(ErrorCode::NotFound, format!("unknown job '{id}'")),
+        };
+        // Waiting without since_event waits for the next event.
+        let since = args.since_event.unwrap_or(if args.wait_ms.is_some() {
+            current.last_event
+        } else {
+            0
+        });
+        let rec = match args.wait_ms {
+            Some(ms) if ms > 0 => {
+                // Waiting sends nothing to Blender: later calls need not wait too.
+                crate::order::let_next_go();
+                match self.jobs.wait(id, since, ms.min(MAX_WAIT_MS)).await {
+                    Ok(r) => r,
+                    Err(e) => return error_result(format!("{e:#}")),
+                }
+            }
+            _ => current,
+        };
+        let mut text = rec.line();
+        for e in rec.events.iter().filter(|e| e.seq > since) {
+            text.push_str(&format!("\n  #{} {}", e.seq, e.message));
+        }
+        if let Some(err) = rec.error.as_ref().and_then(|e| e["message"].as_str()) {
+            text.push_str(&format!("\nerror: {err}"));
+        }
+        if !rec.artifacts.is_empty() {
+            text.push_str(&format!("\nartifacts: {}", rec.artifacts.join(", ")));
+        }
+        data_result(text, rec.to_json(Some(since)))
+    }
+
+    async fn resume_job(&self, args: &SessionArgs) -> CallToolResult {
+        let Some(id) = args.job_id.as_deref() else {
+            return error_with(ErrorCode::InvalidArgument, "resume_job needs job_id");
+        };
+        if self.sessions.cfg.read_only {
+            return read_only_denied();
+        }
+        if let Err(e) = self.local_jobs_only("Resuming a job") {
+            return e;
+        }
+        let (old, snapshot) = match self.jobs.take_for_resume(id) {
+            Ok(v) => v,
+            Err(e) => return error_result(format!("{e:#}")),
+        };
+        let result = match old.kind {
+            JobKind::Render => match serde_json::from_value::<RenderArgs>(old.args.clone()) {
+                Ok(a) => match self.jobs.start_render(
+                    crate::jobs::new_id(JobKind::Render),
+                    self.sessions.cfg.blender.as_deref(),
+                    self.sessions.cfg.factory_startup,
+                    snapshot.clone(),
+                    &a,
+                    &Jobs::plan_of(&old),
+                    old.source_revision,
+                    Some(&old),
+                ) {
+                    Ok(data) => render_started(data),
+                    Err(e) => error_result(format!("{e:#}")),
+                },
+                Err(e) => error_with(
+                    ErrorCode::Internal,
+                    format!("the recorded arguments of job {id} cannot be read: {e}"),
+                ),
+            },
+            _ => match serde_json::from_value::<Op>(old.args.clone()) {
+                Ok(op) => {
+                    self.start_worker(snapshot.clone(), op, old.source_revision, Some(&old))
+                        .await
+                }
+                Err(e) => error_with(
+                    ErrorCode::Internal,
+                    format!("the recorded arguments of job {id} cannot be read: {e}"),
+                ),
+            },
+        };
+        if result.is_error == Some(true) {
+            self.jobs.give_back(&old, &snapshot);
+        }
+        result
+    }
+
+    async fn session_artifact(&self, args: &SessionArgs) -> CallToolResult {
+        // Only the disk is read (a verify may hash a large file): later
+        // calls need not wait for it.
+        crate::order::let_next_go();
+        let artifacts = self.jobs.artifacts.clone();
+        let Some(id) = args.artifact_id.clone() else {
+            let limit = args.limit.unwrap_or(20).max(1);
+            let list = tokio::task::spawn_blocking(move || artifacts.list(limit))
+                .await
+                .unwrap_or_default();
+            let text = if list.is_empty() {
+                "No artifacts recorded.".to_string()
+            } else {
+                list.iter()
+                    .map(|a| {
+                        format!(
+                            "{} | {} | {} | {} bytes{}",
+                            a.id,
+                            a.kind,
+                            a.path,
+                            a.bytes,
+                            a.job_id
+                                .as_deref()
+                                .map(|j| format!(" | job {j}"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return data_result(text, json!({"artifacts": list}));
+        };
+        let verify = args.verify;
+        let found = tokio::task::spawn_blocking(move || {
+            if verify {
+                artifacts.verify(&id)
+            } else {
+                artifacts
+                    .get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("unknown artifact '{id}'"))
+                    .and_then(|a| {
+                        let text = format!(
+                            "Artifact {} ({}): {}, {} bytes, sha256 {}{}{}",
+                            a.id,
+                            a.kind,
+                            a.path,
+                            a.bytes,
+                            a.sha256.as_deref().unwrap_or("(still hashing)"),
+                            match (a.width, a.height) {
+                                (Some(w), Some(h)) => format!(", {w}x{h}"),
+                                _ => String::new(),
+                            },
+                            a.source_revision
+                                .map(|r| format!(", scene revision {r}"))
+                                .unwrap_or_default()
+                        );
+                        Ok((text, serde_json::to_value(&a)?))
+                    })
+            }
+        })
+        .await;
+        match found {
+            Ok(Ok((text, data))) => data_result(text, data),
+            Ok(Err(e)) => error_result(format!("{e:#}")),
+            Err(e) => error_with(ErrorCode::Internal, e.to_string()),
+        }
     }
 }
 
@@ -359,122 +1262,21 @@ impl BlenderServer {
         match args.action {
             RenderAction::Start => {
                 if self.sessions.cfg.read_only {
-                    return Ok(error_result("Denied: the server is in read-only mode."));
+                    return Ok(read_only_denied());
                 }
                 if self.sessions.cfg.remote.is_some() {
-                    return Ok(error_result(
+                    return Ok(error_with(
+                        ErrorCode::Unsupported,
                         "render start needs the server and Blender to share a disk, which a --connect session does not guarantee; use action=run, which renders inside the remote Blender.",
                     ));
                 }
-                // Refused as the blocking render refuses it, before anything
-                // (a checkpoint, a worker) is created.
-                if let Some(frames) = args.frames
-                    && let Err(e) = bmcp_proto::render::check_frames(frames)
-                {
-                    return Ok(error_result(format!("Invalid arguments: {e}")));
-                }
-                let mut args = args;
-                let id = RenderJobs::next_id();
-                if args.output.is_none() {
-                    let base = std::env::temp_dir()
-                        .join(format!("bmcp_{id}"))
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let (output, format) = bmcp_proto::render::start_defaults(&base, &args);
-                    args.output = Some(output);
-                    if let Some(f) = format {
-                        args.file_format = Some(f.into());
-                    }
-                }
-                // The editing Blender checks every argument and lists the cells.
-                let mut plan = match self.call(Op::Render(args.clone())).await {
-                    Ok(reply) => reply.data.unwrap_or_default(),
-                    Err(e) => return Ok(e),
-                };
-                // Outputs come back absolute, for the worker.
-                if let Some(o) = plan["output"].as_str() {
-                    args.output = Some(o.to_string());
-                }
-                let (min_gb, min_warning) = crate::jobs::min_free_gb();
-                let mut warnings: Vec<String> = min_warning.into_iter().collect();
-                let free = plan["disk"]["free_bytes"].as_u64();
-                let disk = plan["disk"]["path"].as_str().unwrap_or("").to_string();
-                // Before the checkpoint is written, then with its size.
-                match crate::jobs::admit(free, min_gb, 0, &disk) {
-                    Ok(w) => warnings.extend(w),
-                    Err(e) => return Ok(error_result(e)),
-                }
-                let ckpt = std::env::temp_dir().join(format!(
-                    "bmcp_ckpt_{}_{}.blend",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                ));
-                let ckpt_s = ckpt.to_string_lossy().replace('\\', "/");
-                if let Err(e) = self
-                    .call(Op::File(FileArgs {
-                        action: FileAction::SaveCopy,
-                        path: Some(ckpt_s),
-                        ..Default::default()
-                    }))
-                    .await
-                {
-                    let _ = std::fs::remove_file(&ckpt);
-                    return Ok(e);
-                }
-                let ckpt_bytes = std::fs::metadata(&ckpt).map(|m| m.len()).unwrap_or(0);
-                if let Err(e) = crate::jobs::admit(free, min_gb, ckpt_bytes, &disk) {
-                    let _ = std::fs::remove_file(&ckpt);
-                    return Ok(error_result(e));
-                }
-                if let Some(planned) = plan["warnings"].as_array() {
-                    warnings.extend(planned.iter().filter_map(|w| w.as_str().map(String::from)));
-                }
-                plan["warnings"] = json!(warnings);
-                match self.jobs.start(
-                    id,
-                    self.sessions.cfg.blender.as_deref(),
-                    self.sessions.cfg.factory_startup,
-                    ckpt,
-                    &args,
-                    &plan,
-                ) {
-                    Ok(data) => {
-                        let cells = data["cells"].as_array().map_or(0, |c| c.len());
-                        let mut text = format!(
-                            "Started background render job {} with {cells} cell(s) -> {}. Poll with render(action='status', job_id='{}').",
-                            data["job_id"].as_str().unwrap_or(""),
-                            data["output"].as_str().unwrap_or(""),
-                            data["job_id"].as_str().unwrap_or("")
-                        );
-                        if cells > 1 {
-                            for c in data["cells"].as_array().into_iter().flatten() {
-                                text.push_str(&format!(
-                                    "\n  {} -> {}",
-                                    c["camera"].as_str().unwrap_or("?"),
-                                    c["output"].as_str().unwrap_or("?")
-                                ));
-                            }
-                        }
-                        if let Some(w) = data["warnings"].as_array().filter(|w| !w.is_empty()) {
-                            text.push_str(&format!(
-                                "\nWarnings: {}",
-                                w.iter()
-                                    .filter_map(|w| w.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("; ")
-                            ));
-                        }
-                        let mut res = text_result(text);
-                        res.structured_content = Some(data);
-                        Ok(res)
-                    }
-                    Err(e) => Ok(error_result(format!("{e:#}"))),
-                }
+                let guard = args.guard.clone();
+                self.idempotent("render", keyed(&guard, &args), Some(&guard), async {
+                    Ok(self.render_start(args.clone()).await)
+                })
+                .await
             }
-            RenderAction::Status => match self.jobs.status(args.job_id.as_deref()) {
+            RenderAction::Status => match self.jobs.render_status(args.job_id.as_deref()) {
                 Ok((text, data)) => {
                     let mut res = text_result(text);
                     res.structured_content = Some(data);
@@ -486,7 +1288,7 @@ impl BlenderServer {
                 let Some(id) = args.job_id.as_deref() else {
                     return Ok(error_result("cancel needs job_id"));
                 };
-                match self.jobs.cancel(id) {
+                match self.jobs.cancel(id).await {
                     Ok((text, data)) => {
                         let mut res = text_result(text);
                         res.structured_content = Some(data);
@@ -592,7 +1394,12 @@ impl BlenderServer {
                     });
                     tx
                 });
-                self.run_visual(Op::Render(args), max_side, progress).await
+                let guard = args.guard.clone();
+                let op = Op::Render(args);
+                self.idempotent("render", keyed(&guard, &op), Some(&guard), async move {
+                    self.run_visual(op, max_side, progress).await
+                })
+                .await
             }
         }
     }
@@ -608,12 +1415,23 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, dedupe, validate, diff) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step)."
+        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, dedupe, validate, diff) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to; with discard_changes it first keeps them in a recovery copy and reports its path. background=true returns a job_id at once: save_copy runs on Blender's next tick, export runs in a worker from a snapshot, validate reopens the file in a fresh Blender. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step)."
     )]
     async fn file(
         &self,
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if args.background {
+            let guard = args.guard.clone();
+            return self
+                .idempotent(
+                    "file",
+                    keyed(&guard, &args),
+                    Some(&guard),
+                    self.file_background(args.clone()),
+                )
+                .await;
+        }
         self.run(Op::File(args)).await
     }
 
@@ -778,14 +1596,50 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Bake textures with Cycles: normal, ambient occlusion, diffuse, roughness, emission, combined and more, from high-poly objects onto a low-poly one or from an object's own shading. Creates the image, bakes, optionally saves it and wires it into the material. Returns a preview."
+        description = "Bake textures with Cycles: normal, ambient occlusion, diffuse, roughness, emission, combined and more, from high-poly objects onto a low-poly one or from an object's own shading. Creates the image, bakes, optionally saves it and wires it into the material. Returns a preview. background=true bakes to output in a worker from a snapshot and returns a job_id at once."
     )]
     async fn bake(
         &self,
         Parameters(args): Parameters<BakeArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let guard = args.guard.clone();
+        if args.background {
+            if self.sessions.cfg.read_only {
+                return Ok(read_only_denied());
+            }
+            if let Err(e) = self.local_jobs_only("A background bake") {
+                return Ok(e);
+            }
+            if args.output.as_deref().is_none_or(|o| o.trim().is_empty()) {
+                return Ok(error_with(
+                    ErrorCode::InvalidArgument,
+                    "a background bake needs output: the worker's scene is thrown away, so the image must be saved to a file",
+                ));
+            }
+            return self
+                .idempotent("bake", keyed(&guard, &args), Some(&guard), async {
+                    let (snapshot, revision) =
+                        match self.snapshot(&args.guard, vec![args.object.clone()]).await {
+                            Ok(s) => s,
+                            Err(e) => return Ok(e),
+                        };
+                    let op = Op::Bake(BakeArgs {
+                        background: false,
+                        preview_size: Some(0),
+                        connect: Some(false),
+                        guard: Guard::default(),
+                        ..args.clone()
+                    });
+                    Ok(self.start_worker(snapshot, op, revision, None).await)
+                })
+                .await;
+        }
         let max_side = args.preview_size.unwrap_or(768);
-        self.run_visual(Op::Bake(args), max_side, None).await
+        let op = Op::Bake(args);
+        self.idempotent("bake", keyed(&guard, &op), Some(&guard), async move {
+            self.run_visual(op, max_side, None).await
+        })
+        .await
     }
 
     #[tool(
@@ -839,7 +1693,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Manage Blender instances: list them, pick the active one, launch a new one (windowed or headless), or close a headless one."
+        description = "Manage Blender instances: list them, pick the active one, launch a new one (windowed or headless), or close a headless one. status: whether Blender answers and what is busy. jobs: background renders, exports, bakes, saves and validations with progress and numbered events (since_event, wait_ms to wait for news); they outlive the server (a job running when it stopped reads interrupted). cancel_job stops one; resume_job runs a failed or interrupted render, export or bake again from its snapshot, skipping outputs that already validate. artifact: files written through this server with size, SHA-256, pixel size and source revision; verify hashes and decodes again."
     )]
     async fn session(
         &self,
@@ -971,6 +1825,17 @@ impl BlenderServer {
                 Ok(pid) => text_result(format!("Closed pid {pid}")),
                 Err(e) => error_result(format!("{e:#}")),
             },
+            SessionAction::Status => self.session_status(server_json.clone()).await,
+            SessionAction::Jobs => self.session_jobs(&args).await,
+            SessionAction::CancelJob => match args.job_id.as_deref() {
+                None => error_with(ErrorCode::InvalidArgument, "cancel_job needs job_id"),
+                Some(id) => match self.jobs.cancel(id).await {
+                    Ok((text, data)) => data_result(text, data),
+                    Err(e) => error_result(format!("{e:#}")),
+                },
+            },
+            SessionAction::ResumeJob => self.resume_job(&args).await,
+            SessionAction::Artifact => self.session_artifact(&args).await,
         })
     }
 }
@@ -1203,5 +2068,83 @@ mod tests {
                 .structured_content
                 .is_none()
         );
+    }
+
+    #[test]
+    fn errors_carry_their_code_next_to_the_text() {
+        let e = error_with(ErrorCode::RevisionConflict, "revision conflict: expected 1");
+        assert_eq!(e.is_error, Some(true));
+        assert_eq!(
+            e.structured_content,
+            Some(
+                json!({"error": {"code": "REVISION_CONFLICT", "message": "revision conflict: expected 1"}})
+            )
+        );
+        let code = |r: CallToolResult| r.structured_content.unwrap()["error"]["code"].clone();
+        assert_eq!(code(error_result("Denied: read-only")), "DENIED");
+        assert_eq!(code(error_result("unknown job 'x'")), "NOT_FOUND");
+        assert_eq!(code(error_result("file not found: a.blend")), "NOT_FOUND");
+        assert_eq!(
+            code(error_result("cancel needs job_id")),
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(code(read_only_denied()), "DENIED");
+        // A failure from Blender keeps its kind prefix and its own code.
+        let f = bmcp_proto::Failure::new(FailKind::Invalid, "cannot create /x: denied")
+            .with_code(ErrorCode::IoError);
+        assert_eq!(
+            failure_text(&f),
+            "Invalid arguments: cannot create /x: denied"
+        );
+        assert_eq!(f.error_code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn written_files_follow_the_action_that_wrote_them() {
+        let export = json!({"path": "/o/a.glb", "format": "glb", "sha256": "ab"});
+        assert_eq!(
+            written_files(&Writes::File(FileAction::Export), &export),
+            vec![("export", "/o/a.glb".to_string(), Some("ab".to_string()))]
+        );
+        // Reading the file's path is not writing it; a queued save is
+        // recorded by its job.
+        let info = json!({"path": "/o/scene.blend", "unsaved_changes": false});
+        assert!(written_files(&Writes::File(FileAction::Info), &info).is_empty());
+        let queued = json!({"path": "/o/c.blend", "deferred": "save-1"});
+        assert!(written_files(&Writes::File(FileAction::SaveCopy), &queued).is_empty());
+        let opened = json!({"recovery_copy": {"path": "/r/x.blend"}});
+        assert_eq!(
+            written_files(&Writes::File(FileAction::Open), &opened)[0].0,
+            "recovery"
+        );
+        let render = json!({"output": {"path": "/o/r.png", "size_bytes": 3}});
+        assert_eq!(written_files(&Writes::Render, &render)[0].1, "/o/r.png");
+        assert!(written_files(&Writes::Bake, &json!({"output": null})).is_empty());
+        // In a batch, each step by its own arguments.
+        let op = Op::Batch(
+            serde_json::from_value(json!({"steps": [
+                {"op": "file", "args": {"action": "info"}},
+                {"op": "export", "args": {"path": "/o/b.fbx"}},
+                {"op": "object", "args": {"action": "create", "kind": "cube"}}]}))
+            .unwrap(),
+        );
+        let writes = writes_of(&op).unwrap();
+        let data = json!({"results": [
+            {"index": 0, "ok": true, "op": "file", "data": {"path": "/o/scene.blend"}},
+            {"index": 1, "ok": true, "op": "export", "data": {"path": "/o/b.fbx", "sha256": "cd"}},
+            {"index": 2, "ok": true, "op": "object", "data": null}]});
+        assert_eq!(
+            written_files(&writes, &data),
+            vec![("export", "/o/b.fbx".to_string(), Some("cd".to_string()))]
+        );
+        assert!(writes_of(&Op::Ping).is_none());
+    }
+
+    #[test]
+    fn only_calls_with_a_request_id_are_keyed() {
+        let mut g = Guard::default();
+        assert!(keyed(&g, &json!({"a": 1})).is_none());
+        g.request_id = Some("r".into());
+        assert_eq!(keyed(&g, &json!({"a": 1})), Some(json!({"a": 1})));
     }
 }

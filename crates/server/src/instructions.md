@@ -11,7 +11,11 @@ Every changing call is one undo step and reports a diff of the scene. A failed c
 
 batch
 - batch runs several of these calls in one round trip, as one undo step that is rolled back whole if any step fails. Use it for a known sequence of edits, not to skip looking at the result.
-- scene and file show a scene revision that goes up with every change made through this server. Pass it as expected_revision so a batch refuses to run on a scene that changed since you read it (in an interactive session the user may be working too). dry_run checks the steps without running them.
+- scene and file show a scene revision that goes up with every change made through this server. Pass it as expected_revision so a batch (or any changing call, undo included) refuses to run on a scene that changed since you read it (in an interactive session the user may be working too). dry_run checks the steps without running them.
+- Every changing call also takes request_id (a retry with the same id and arguments returns the first reply instead of running twice) and expect_count (refuse unless the objects or globs resolve to exactly that many). Errors carry a code in their structured result: NOT_FOUND, INVALID_ARGUMENT, REVISION_CONFLICT, COUNT_MISMATCH, BUSY, IDEMPOTENCY_CONFLICT, IO_ERROR, UNSUPPORTED and others.
+
+Long work
+- render start, file export, save_copy or validate with background=true, and bake with background=true return a job_id at once. session action=jobs follows a job (wait_ms waits for news), cancel_job stops it, resume_job reruns a failed or interrupted one. session action=artifact lists and verifies the files written.
 
 exec
 - End the script with an expression to get its value back.

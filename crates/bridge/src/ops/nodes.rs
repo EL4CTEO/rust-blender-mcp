@@ -502,29 +502,75 @@ fn dump_node(node: &Obj<'_>, fresh: Option<&Obj<'_>>, base: &HashSet<String>) ->
     Ok(Value::Object(out))
 }
 
-fn get(py: Python<'_>, tree: &Obj<'_>, label: &str) -> OpResult {
-    let base = base_props(py)?;
-    let mut scratch = Scratch::new(py, &tree.string("bl_idname")?)?;
-    let nodes = tree.g("nodes")?.each()?;
-    let mut dumped = Vec::with_capacity(nodes.len());
-    let mut failure = None;
-    for node in &nodes {
-        let fresh = scratch.fresh(&node.string("bl_idname")?);
-        match dump_node(node, fresh.as_ref(), &base) {
-            Ok(v) => dumped.push(v.to_string()),
-            Err(e) => {
-                failure = Some(e);
-                break;
+/// One line about a node for a summary: what it is and how it is wired.
+fn summarize_node(node: &Obj<'_>) -> PyResult<Value> {
+    let linked = |attr: &str| -> PyResult<usize> {
+        let mut n = 0;
+        for s in node.g(attr)?.each()? {
+            if s.b("is_linked")? {
+                n += 1;
             }
         }
+        Ok(n)
+    };
+    let mut out = Map::new();
+    out.insert("id".into(), json!(node.string("name")?));
+    out.insert("type".into(), json!(node.string("bl_idname")?));
+    let label = node.string("label")?;
+    if !label.is_empty() {
+        out.insert("label".into(), json!(label));
     }
-    scratch.drop();
-    if let Some(e) = failure {
-        return Err(e.into());
+    out.insert("linked_inputs".into(), json!(linked("inputs")?));
+    out.insert("linked_outputs".into(), json!(linked("outputs")?));
+    Ok(Value::Object(out))
+}
+
+fn get(py: Python<'_>, tree: &Obj<'_>, label: &str, a: &NodesArgs) -> OpResult {
+    let all_nodes = tree.g("nodes")?.each()?;
+    let total = all_nodes.len();
+    let paged = a.limit.is_some() || a.offset > 0;
+    let start = a.offset.min(total);
+    let end = a
+        .limit
+        .map_or(total, |l| start.saturating_add(l).min(total));
+    let nodes = &all_nodes[start..end];
+    let shown: HashSet<String> = nodes
+        .iter()
+        .map(|n| n.string("name"))
+        .collect::<PyResult<_>>()?;
+    let mut dumped = Vec::with_capacity(nodes.len());
+    if a.summary {
+        for node in nodes {
+            dumped.push(summarize_node(node)?.to_string());
+        }
+    } else {
+        let base = base_props(py)?;
+        let mut scratch = Scratch::new(py, &tree.string("bl_idname")?)?;
+        let mut failure = None;
+        for node in nodes {
+            let fresh = scratch.fresh(&node.string("bl_idname")?);
+            match dump_node(node, fresh.as_ref(), &base) {
+                Ok(v) => dumped.push(v.to_string()),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        scratch.drop();
+        if let Some(e) = failure {
+            return Err(e.into());
+        }
     }
     let mut links = Vec::new();
+    let mut links_total = 0;
     for link in tree.g("links")?.each()? {
+        links_total += 1;
         let (from, to) = (link.g("from_node")?, link.g("to_node")?);
+        // A page shows the links that touch its nodes.
+        if paged && !shown.contains(&from.string("name")?) && !shown.contains(&to.string("name")?) {
+            continue;
+        }
         links.push(
             json!([
                 from.string("name")?,
@@ -548,12 +594,22 @@ fn get(py: Python<'_>, tree: &Obj<'_>, label: &str) -> OpResult {
             interface.push(m.to_string());
         }
     }
-    let mut out = format!(
-        "{label} ({}): {} nodes, {} links\n",
-        tree.string("bl_idname")?,
-        dumped.len(),
-        links.len()
-    );
+    let mut out = if paged {
+        format!(
+            "{label} ({}): nodes {}-{} of {total}, {} of {links_total} links (those touching them)\n",
+            tree.string("bl_idname")?,
+            start + usize::from(end > start),
+            end,
+            links.len()
+        )
+    } else {
+        format!(
+            "{label} ({}): {} nodes, {} links\n",
+            tree.string("bl_idname")?,
+            dumped.len(),
+            links.len()
+        )
+    };
     out.push_str(&format!(
         "{{\"nodes\":[\n{}\n],\n\"links\":[{}]",
         dumped.join(",\n"),
@@ -563,7 +619,24 @@ fn get(py: Python<'_>, tree: &Obj<'_>, label: &str) -> OpResult {
         out.push_str(&format!(",\n\"interface\":[{}]", interface.join(",")));
     }
     out.push_str("}\n");
-    Ok(Reply::text(out))
+    if paged && end < total {
+        out.push_str(&format!(
+            "{} more node(s): call again with offset={end}.\n",
+            total - end
+        ));
+    }
+    Ok(Reply {
+        text: out,
+        data: Some(json!({
+            "nodes_total": total,
+            "offset": start,
+            "returned": end - start,
+            "links_total": links_total,
+            "links_returned": links.len(),
+            "summary": a.summary,
+        })),
+        ..Default::default()
+    })
 }
 
 fn apply_node(
@@ -960,7 +1033,7 @@ pub fn run(py: Python<'_>, a: &NodesArgs) -> OpResult {
                 .as_deref()
                 .ok_or_else(|| invalid("get needs a target, e.g. material:Name"))?;
             let (tree, label) = resolve(py, target, false, "")?;
-            get(py, &tree, &label)
+            get(py, &tree, &label, a)
         }
         NodesAction::Apply => {
             let target = a

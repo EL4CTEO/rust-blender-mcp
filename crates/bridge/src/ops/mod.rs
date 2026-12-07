@@ -104,6 +104,21 @@ pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) ->
     Ok(reply)
 }
 
+/// Runs one operation in a worker Blender that has no connection: the work
+/// of a background job (file export, bake) on a snapshot of the scene.
+pub fn run_standalone(py: Python<'_>, op: &Op) -> OpResult {
+    match op {
+        Op::File(a) if a.action == FileAction::Export && !a.background => {
+            contain_panics(|| io::file(py, a))
+        }
+        Op::Bake(a) if !a.background => transaction(py, "bake", || bake::run(py, a)),
+        other => Err(invalid(format!(
+            "a background worker runs file export or bake, not {}",
+            other.name()
+        ))),
+    }
+}
+
 pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
     run_op(py, job, &job.op)
 }
@@ -201,5 +216,6 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         Op::Batch(_) => Err(crate::error::invalid(
             "a batch cannot contain another batch",
         )),
+        Op::Deferred(a) => runtime::deferred_status(a),
     }
 }

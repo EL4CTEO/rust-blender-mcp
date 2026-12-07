@@ -53,7 +53,7 @@ the bridge status, connected clients, and Blender PID.
 | Build | `object` `modifier` `mesh_edit` (and raw geometry) `set` |
 | Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven) |
 | Animate and render | `animate` `stage` `render` |
-| Files and sessions | `file` (open, save, export, import, validate) `undo` `session` |
+| Files and sessions | `file` (open, save, export, import, validate) `undo` `session` (status, background jobs, written files) |
 | Anything else | `exec` (Python, as a transaction) `batch` (many calls, one undo step) |
 
 Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`) and three resources (`blender://scene`, `blender://file`, `blender://instances`).

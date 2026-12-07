@@ -103,14 +103,8 @@ impl Results {
 }
 
 pub fn run(py: Python<'_>, job: &Job, a: &BatchArgs) -> OpResult {
+    // expected_revision was checked with the guard before the batch began.
     let revision = runtime::revision();
-    if let Some(expected) = a.expected_revision
-        && expected != revision
-    {
-        return Err(invalid(format!(
-            "revision conflict: expected {expected}, current {revision}. The scene changed since the batch was planned: read it again (scene and file show the revision) and resubmit. Nothing was run."
-        )));
-    }
     if a.steps.is_empty() {
         return Err(invalid("a batch needs at least one step"));
     }
@@ -170,8 +164,25 @@ fn plan(py: Python<'_>, job: &Job, a: &BatchArgs, step: &BatchStep) -> Result<Op
             "it modifies the scene and the server is in read-only mode.",
         ));
     }
+    if let Some(guard) = op.guard() {
+        if guard.request_id.is_some() {
+            return Err(Failure::new(
+                FailKind::Invalid,
+                "request_id belongs on the batch itself, not on its steps",
+            ));
+        }
+        // A step's revision is the batch's: nothing commits until the end.
+        super::util::check_revision(guard.expected_revision, "this step")
+            .map_err(|err| err.into_failure(py))?;
+    }
     match &op {
         Op::Exec(e) => exec::precheck(py, job, e).map_err(|err| err.into_failure(py))?,
+        Op::File(f) if f.background => {
+            return Err(Failure::new(
+                FailKind::Invalid,
+                "background=true starts a job, which needs a call of its own",
+            ));
+        }
         Op::File(f) if a.atomic && matches!(f.action, FileAction::Open | FileAction::New) => {
             return Err(Failure::new(
                 FailKind::Invalid,
@@ -181,6 +192,12 @@ fn plan(py: Python<'_>, job: &Job, a: &BatchArgs, step: &BatchStep) -> Result<Op
         _ => {}
     }
     Ok(op)
+}
+
+/// A step's expect_count, checked just before it runs: earlier steps may
+/// have created or removed what it names.
+fn step_count_check(py: Python<'_>, op: &Op) -> Result<(), OpErr> {
+    super::util::check_count(py, op)
 }
 
 fn dry_run(a: &BatchArgs, planned: &[Planned<'_>], revision: u64) -> Reply {
@@ -258,7 +275,10 @@ fn atomic(
             break;
         }
         ran_change |= p.op.mutates();
-        match super::contain_panics(|| run_nested(py, job, &p.op)) {
+        match super::contain_panics(|| {
+            step_count_check(py, &p.op)?;
+            run_nested(py, job, &p.op)
+        }) {
             Ok(reply) => results.push(p, Ok(reply)),
             Err(e) => {
                 failed = Some((p, e.into_failure(py)));
@@ -358,7 +378,7 @@ fn sequential(
             results.push(p, Err(&Failure::new(FailKind::Cancelled, "not run")));
             continue;
         }
-        match run_op(py, job, &p.op) {
+        match step_count_check(py, &p.op).and_then(|()| run_op(py, job, &p.op)) {
             Ok(reply) => results.push(p, Ok(reply)),
             Err(e) => {
                 let failure = e.into_failure(py);

@@ -23,7 +23,7 @@ pub const APP_DIR: &str = "rust-blender-mcp";
 /// Features this bridge offers beyond the base protocol, announced in the
 /// handshake and the instance file so a server can tell what an older bridge
 /// lacks.
-pub const BRIDGE_CAPABILITIES: &[&str] = &["batch", "revisions"];
+pub const BRIDGE_CAPABILITIES: &[&str] = &["batch", "revisions", "guards", "deferred"];
 /// Environment variable that makes the bridge also listen on TCP, e.g.
 /// `127.0.0.1:19876` (or port 0 for any free port). Unset: local socket only.
 pub const TCP_LISTEN_ENV: &str = "BMCP_TCP_LISTEN";
@@ -153,10 +153,100 @@ pub enum FailKind {
     Internal,
 }
 
+/// Machine-readable reason of a failure, reported next to the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    /// A named object, datablock, file, job or artifact does not exist.
+    NotFound,
+    InvalidArgument,
+    /// expected_revision no longer matches the scene.
+    RevisionConflict,
+    /// expect_count does not match what the names resolve to.
+    CountMismatch,
+    /// Something else is running that this call has to wait for.
+    Busy,
+    /// A request_id was reused with different arguments.
+    IdempotencyConflict,
+    /// Reading or writing a file failed.
+    IoError,
+    /// This build, bridge or session cannot do it.
+    Unsupported,
+    /// Refused by the exec policy or read-only mode.
+    Denied,
+    Cancelled,
+    /// No Blender is reachable, or the connection broke.
+    Unavailable,
+    /// A user script raised.
+    ScriptError,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::NotFound => "NOT_FOUND",
+            ErrorCode::InvalidArgument => "INVALID_ARGUMENT",
+            ErrorCode::RevisionConflict => "REVISION_CONFLICT",
+            ErrorCode::CountMismatch => "COUNT_MISMATCH",
+            ErrorCode::Busy => "BUSY",
+            ErrorCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            ErrorCode::IoError => "IO_ERROR",
+            ErrorCode::Unsupported => "UNSUPPORTED",
+            ErrorCode::Denied => "DENIED",
+            ErrorCode::Cancelled => "CANCELLED",
+            ErrorCode::Unavailable => "UNAVAILABLE",
+            ErrorCode::ScriptError => "SCRIPT_ERROR",
+            ErrorCode::Internal => "INTERNAL",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(code.to_string())).ok()
+    }
+
+    /// The code a failure without an explicit one stands for: by its kind,
+    /// and for bad arguments by the wording of the usual "does not exist"
+    /// messages.
+    pub fn infer(kind: FailKind, message: &str) -> Self {
+        match kind {
+            FailKind::Python => ErrorCode::ScriptError,
+            FailKind::Denied => ErrorCode::Denied,
+            FailKind::Cancelled => ErrorCode::Cancelled,
+            FailKind::Internal => ErrorCode::Internal,
+            FailKind::Invalid => {
+                let m = message.to_lowercase();
+                if m.starts_with("revision conflict") {
+                    ErrorCode::RevisionConflict
+                } else if m.starts_with("no ") && m.contains(" named ")
+                    || m.contains("not found")
+                    || m.contains("no object in the scene matches")
+                    || m.starts_with("unknown job")
+                    || m.starts_with("unknown artifact")
+                {
+                    ErrorCode::NotFound
+                } else {
+                    ErrorCode::InvalidArgument
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Failure {
     pub kind: FailKind,
     pub message: String,
+    /// An ErrorCode name. A string on the wire, so a code added later does
+    /// not stop an older server from reading the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl Failure {
@@ -164,9 +254,45 @@ impl Failure {
         Self {
             kind,
             message: message.into(),
+            code: None,
         }
     }
+
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.code = Some(code.as_str().to_string());
+        self
+    }
+
+    /// The explicit code, else the one inferred from kind and message.
+    pub fn error_code(&self) -> ErrorCode {
+        self.code
+            .as_deref()
+            .and_then(ErrorCode::parse)
+            .unwrap_or_else(|| ErrorCode::infer(self.kind, &self.message))
+    }
 }
+
+/// Python a fresh Blender runs once it has opened a file, to prove it loads
+/// and report what it holds (file validate cold_reopen and validate jobs).
+pub const COLD_PROBE: &str = r#"
+import bpy, json, os
+s = bpy.context.scene
+missing = [i.name for i in bpy.data.images
+           if i.source == 'FILE' and not i.packed_file and i.filepath
+           and not os.path.exists(bpy.path.abspath(i.filepath))]
+print("BMCP_VALIDATE " + json.dumps({
+    "objects": len(bpy.data.objects),
+    "scene_objects": len(s.objects),
+    "scenes": len(bpy.data.scenes),
+    "scene": s.name,
+    "active_camera": s.camera.name if s.camera else None,
+    "engine": s.render.engine,
+    "missing_images": len(missing),
+    "missing_image_names": missing[:20],
+    "file_version": ".".join(str(v) for v in bpy.data.version),
+    "blender_version": bpy.app.version_string,
+}))
+"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Blob {
@@ -318,7 +444,10 @@ mod tests {
                         .unwrap(),
                     id: Some("a".into()),
                 }],
-                expected_revision: Some(7),
+                guard: Guard {
+                    expected_revision: Some(7),
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         };
@@ -329,7 +458,7 @@ mod tests {
         else {
             panic!("wrong variant");
         };
-        assert!(a.atomic && a.expected_revision == Some(7));
+        assert!(a.atomic && a.guard.expected_revision == Some(7));
         let Op::Object(o) = a.steps[0].to_op().unwrap() else {
             panic!("wrong op");
         };
@@ -401,6 +530,102 @@ mod tests {
             (scatter.linked, scatter.count, scatter.seed),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn failures_carry_a_code_that_older_peers_can_ignore() {
+        let f = Failure::new(FailKind::Invalid, "no object named 'X'; available: A");
+        assert_eq!(f.error_code(), ErrorCode::NotFound);
+        let coded = Failure::new(FailKind::Invalid, "x").with_code(ErrorCode::IoError);
+        assert_eq!(coded.error_code(), ErrorCode::IoError);
+        // A code this build does not know falls back to the inferred one.
+        let future = Failure {
+            code: Some("SOMETHING_NEW".into()),
+            ..Failure::new(FailKind::Denied, "no")
+        };
+        assert_eq!(future.error_code(), ErrorCode::Denied);
+        // Over the wire, and from a bridge that sends no code at all.
+        let msg = BridgeMsg::Done {
+            id: 1,
+            result: Err(coded),
+        };
+        let BridgeMsg::Done {
+            result: Err(back), ..
+        } = read_frame(&mut &encode(&msg).unwrap()[..]).unwrap()
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(back.error_code(), ErrorCode::IoError);
+        #[derive(Serialize)]
+        struct OldFailure {
+            kind: FailKind,
+            message: String,
+        }
+        #[derive(Serialize)]
+        enum OldMsg {
+            Done {
+                id: u64,
+                result: Result<Reply, OldFailure>,
+            },
+        }
+        let old = OldMsg::Done {
+            id: 2,
+            result: Err(OldFailure {
+                kind: FailKind::Invalid,
+                message: "revision conflict: expected 1, current 2".into(),
+            }),
+        };
+        let BridgeMsg::Done {
+            result: Err(back), ..
+        } = read_frame(&mut &encode(&old).unwrap()[..]).unwrap()
+        else {
+            panic!("wrong variant");
+        };
+        assert!(back.code.is_none());
+        assert_eq!(back.error_code(), ErrorCode::RevisionConflict);
+    }
+
+    #[test]
+    fn error_codes_map_from_every_kind() {
+        for (kind, message, code) in [
+            (FailKind::Python, "ZeroDivisionError", "SCRIPT_ERROR"),
+            (FailKind::Denied, "read-only", "DENIED"),
+            (FailKind::Cancelled, "interrupted", "CANCELLED"),
+            (FailKind::Internal, "bridge bug", "INTERNAL"),
+            (FailKind::Invalid, "objects is empty", "INVALID_ARGUMENT"),
+            (FailKind::Invalid, "file not found: a.blend", "NOT_FOUND"),
+            (
+                FailKind::Invalid,
+                "no object in the scene matches 'W*'",
+                "NOT_FOUND",
+            ),
+            (FailKind::Invalid, "no material named 'M'", "NOT_FOUND"),
+            (FailKind::Invalid, "unknown job 'x'", "NOT_FOUND"),
+            (
+                FailKind::Invalid,
+                "revision conflict: expected 1",
+                "REVISION_CONFLICT",
+            ),
+        ] {
+            assert_eq!(ErrorCode::infer(kind, message).as_str(), code, "{message}");
+        }
+        for name in [
+            "NOT_FOUND",
+            "INVALID_ARGUMENT",
+            "REVISION_CONFLICT",
+            "COUNT_MISMATCH",
+            "BUSY",
+            "IDEMPOTENCY_CONFLICT",
+            "IO_ERROR",
+            "UNSUPPORTED",
+            "DENIED",
+            "CANCELLED",
+            "UNAVAILABLE",
+            "SCRIPT_ERROR",
+            "INTERNAL",
+        ] {
+            assert_eq!(ErrorCode::parse(name).unwrap().as_str(), name);
+        }
     }
 
     #[test]
