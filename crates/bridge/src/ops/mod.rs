@@ -96,11 +96,10 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
         Op::Object(a) => transaction(py, "object", || object::run(py, a)),
         Op::Set(a) => transaction(py, "set", || set::run(py, a)),
         Op::Modifier(a) => transaction(py, "modifier", || modifier::run(py, a)),
-        Op::Material(a) if matches!(a.action, bmcp_proto::MaterialAction::List) => {
-            material::run(py, a)
-        }
+        Op::Material(a) if !job.op.mutates() => material::run(py, a),
         Op::Material(a) => transaction(py, "material", || material::run(py, a)),
         Op::MeshEdit(a) => transaction(py, "mesh_edit", || mesh_edit::run(py, a)),
+        Op::Uv(a) if !job.op.mutates() => uv::run(py, a),
         Op::Uv(a) => transaction(py, "uv", || uv::run(py, a)),
         Op::Bake(a) => transaction(py, "bake", || bake::run(py, a)),
         Op::Animate(a) if matches!(a.action, bmcp_proto::AnimateAction::Get) => animate::run(py, a),

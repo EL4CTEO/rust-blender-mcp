@@ -279,6 +279,200 @@ pub fn analyze(m: &MeshData) -> Analysis {
     a
 }
 
+/// UV health of one layer, as reported by the uv audit.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct UvAudit {
+    /// Summed UV area of all faces as a fraction of the 0-1 square. Above 1
+    /// means tiling or overlaps.
+    pub coverage: f64,
+    /// Faces with no area in UV space.
+    pub zero_area_faces: usize,
+    /// Faces wound the other way in UV space (mirrored islands).
+    pub flipped_faces: usize,
+    /// Face corners outside the 0-1 square.
+    pub outside_corners: usize,
+    /// Groups of faces connected through edges with matching UVs.
+    pub islands: usize,
+    /// Islands that reach outside the 0-1 square.
+    pub islands_outside: usize,
+}
+
+/// An edge by its two vertices and the (quantised) UVs at each end.
+type UvEdge = (i32, i32, (i64, i64), (i64, i64));
+
+fn uv_key(u: f32, v: f32) -> (i64, i64) {
+    (
+        (u as f64 * 1e5).round() as i64,
+        (v as f64 * 1e5).round() as i64,
+    )
+}
+
+fn outside(u: f32, v: f32) -> bool {
+    !(-1e-4..=1.0001).contains(&u) || !(-1e-4..=1.0001).contains(&v)
+}
+
+/// Audits the UVs of `m` (None when it has no UV layer).
+pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
+    let uvs = m.uv.as_ref()?;
+    let nf = m.faces();
+    let mut a = UvAudit::default();
+    let mut parent: Vec<u32> = (0..nf as u32).collect();
+    let mut edges: HashMap<UvEdge, u32> = HashMap::new();
+    for f in 0..nf {
+        let r = m.face(f);
+        let mut area = 0.0f64;
+        for c in r.clone() {
+            let next = if c + 1 == r.end { r.start } else { c + 1 };
+            let (u0, v0) = (uvs[c * 2], uvs[c * 2 + 1]);
+            let (u1, v1) = (uvs[next * 2], uvs[next * 2 + 1]);
+            area += u0 as f64 * v1 as f64 - u1 as f64 * v0 as f64;
+            let (a0, a1) = (m.loop_verts[c], m.loop_verts[next]);
+            let (k0, k1) = (uv_key(u0, v0), uv_key(u1, v1));
+            let key = if a0 <= a1 {
+                (a0, a1, k0, k1)
+            } else {
+                (a1, a0, k1, k0)
+            };
+            match edges.get(&key) {
+                Some(&other) => {
+                    let (x, y) = (find(&mut parent, f as u32), find(&mut parent, other));
+                    if x != y {
+                        parent[x as usize] = y;
+                    }
+                }
+                None => {
+                    edges.insert(key, f as u32);
+                }
+            }
+        }
+        area /= 2.0;
+        if area.abs() < 1e-12 {
+            a.zero_area_faces += 1;
+        } else if area < 0.0 {
+            a.flipped_faces += 1;
+        }
+        a.coverage += area.abs();
+    }
+    a.outside_corners = uvs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|c| outside(c[0], c[1]))
+        .count();
+    let mut roots: HashMap<u32, bool> = HashMap::new();
+    for f in 0..nf {
+        let root = find(&mut parent, f as u32);
+        let out = m.face(f).any(|c| outside(uvs[c * 2], uvs[c * 2 + 1]));
+        *roots.entry(root).or_insert(false) |= out;
+    }
+    a.islands = roots.len();
+    a.islands_outside = roots.values().filter(|o| **o).count();
+    Some(a)
+}
+
+/// Area-weighted face normals of a mesh whose positions are `co`: their
+/// sum and the sum of their absolute values.
+pub fn normal_sums(m: &MeshData, co: &[V3]) -> (V3, V3) {
+    let (mut sum, mut abs) = ([0.0; 3], [0.0; 3]);
+    for f in 0..m.faces() {
+        let r = m.face(f);
+        let mut n = [0.0; 3];
+        for c in r.clone() {
+            let next = if c + 1 == r.end { r.start } else { c + 1 };
+            let p = co[m.loop_verts[c] as usize];
+            let q = co[m.loop_verts[next] as usize];
+            n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        for i in 0..3 {
+            sum[i] += n[i] / 2.0;
+            abs[i] += n[i].abs() / 2.0;
+        }
+    }
+    (sum, abs)
+}
+
+/// The u and v directions of a planar projection seen along `normal`:
+/// u points right and v up, with Z as up unless looking straight along it.
+pub fn planar_basis(normal: V3) -> (V3, V3) {
+    let n = normalize(normal);
+    let up = if n[2].abs() > 0.999 {
+        [0.0, if n[2] > 0.0 { 1.0 } else { -1.0 }, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = normalize(cross(up, n));
+    (u, cross(n, u))
+}
+
+fn normalize(v: V3) -> V3 {
+    let l = len(v);
+    if l == 0.0 {
+        v
+    } else {
+        [v[0] / l, v[1] / l, v[2] / l]
+    }
+}
+
+/// Projects every face corner onto the (u, v) plane. With `tile` one UV
+/// unit covers that many metres; otherwise the result is fitted into 0-1
+/// keeping proportions. None when the projection has no extent.
+pub fn planar_uvs(
+    co: &[V3],
+    loop_verts: &[i32],
+    u: V3,
+    v: V3,
+    tile: Option<[f64; 2]>,
+) -> Option<Vec<f32>> {
+    let st: Vec<(f64, f64)> = loop_verts
+        .iter()
+        .map(|i| {
+            let p = co[*i as usize];
+            (dot(p, u), dot(p, v))
+        })
+        .collect();
+    let out = match tile {
+        Some([tu, tv]) => st
+            .iter()
+            .flat_map(|(s, t)| [(s / tu) as f32, (t / tv) as f32])
+            .collect(),
+        None => {
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for (s, t) in &st {
+                lo = [lo[0].min(*s), lo[1].min(*t)];
+                hi = [hi[0].max(*s), hi[1].max(*t)];
+            }
+            let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+            if extent.is_nan() || extent <= 1e-12 {
+                return None;
+            }
+            st.iter()
+                .flat_map(|(s, t)| [((s - lo[0]) / extent) as f32, ((t - lo[1]) / extent) as f32])
+                .collect()
+        }
+    };
+    Some(out)
+}
+
+/// Scales by `scale` and rotates by `rotation` radians (counter-clockwise)
+/// about `pivot`, then adds `offset`, in place on [u, v, u, v, ...].
+pub fn transform_uvs(
+    uv: &mut [f32],
+    scale: [f64; 2],
+    rotation: f64,
+    offset: [f64; 2],
+    pivot: [f64; 2],
+) {
+    let (sin, cos) = rotation.sin_cos();
+    for c in uv.as_chunks_mut::<2>().0 {
+        let x = (c[0] as f64 - pivot[0]) * scale[0];
+        let y = (c[1] as f64 - pivot[1]) * scale[1];
+        c[0] = (x * cos - y * sin + pivot[0] + offset[0]) as f32;
+        c[1] = (x * sin + y * cos + pivot[1] + offset[1]) as f32;
+    }
+}
+
 /// Columns for a node graph: sinks at depth 0, their inputs further left.
 /// links are (from, to) indices. Returns one depth per node; cycles are cut.
 pub fn layer_depths(nodes: usize, links: &[(usize, usize)]) -> Vec<usize> {
@@ -467,6 +661,67 @@ mod tests {
                 collapsed_faces: 1
             })
         );
+    }
+
+    #[test]
+    fn uv_audit_counts_islands_and_problems() {
+        // Two quads sharing edge 1-2; second quad split off in UV space.
+        let co = vec![
+            0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 2., 0., 0., 2., 1., 0.,
+        ];
+        let mut m = build(co, &[vec![0, 1, 2, 3], vec![1, 4, 5, 2]]);
+        assert_eq!(uv_audit(&m), None);
+        m.uv = Some(vec![
+            0., 0., 0.5, 0., 0.5, 0.5, 0., 0.5, // face 0
+            0.5, 0., 1., 0., 1., 0.5, 0.5, 0.5, // face 1 joined to face 0
+        ]);
+        let a = uv_audit(&m).unwrap();
+        assert_eq!((a.islands, a.islands_outside, a.outside_corners), (1, 0, 0));
+        assert!((a.coverage - 0.5).abs() < 1e-6);
+        // Move face 1 away and outside 0-1: two islands, one outside.
+        m.uv = Some(vec![
+            0., 0., 0.5, 0., 0.5, 0.5, 0., 0.5, //
+            1.5, 0., 2., 0., 2., 0.5, 1.5, 0.5,
+        ]);
+        let a = uv_audit(&m).unwrap();
+        assert_eq!((a.islands, a.islands_outside, a.outside_corners), (2, 1, 4));
+        // Collapse face 1 and mirror face 0.
+        m.uv = Some(vec![
+            0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0., //
+            0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2,
+        ]);
+        let a = uv_audit(&m).unwrap();
+        assert_eq!((a.zero_area_faces, a.flipped_faces), (1, 1));
+    }
+
+    #[test]
+    fn planar_projection_and_transform() {
+        let co = [[0., 0., 0.], [2., 0., 0.], [2., 0., 1.], [0., 0., 1.]];
+        let m = build(
+            co.iter().flatten().copied().map(|v| v as f32).collect(),
+            &[vec![0, 1, 2, 3]],
+        );
+        let (sum, abs) = normal_sums(&m, &co);
+        assert!((sum[1] + 2.0).abs() < 1e-9 && (abs[1] - 2.0).abs() < 1e-9);
+        let (u, v) = planar_basis(sum);
+        assert!((u[0] - 1.0).abs() < 1e-9 && (v[2] - 1.0).abs() < 1e-9);
+        let fit = planar_uvs(&co, &m.loop_verts, u, v, None).unwrap();
+        assert_eq!(fit, vec![0., 0., 1., 0., 1., 0.5, 0., 0.5]);
+        let metric = planar_uvs(&co, &m.loop_verts, u, v, Some([0.5, 0.5])).unwrap();
+        assert_eq!(metric[2..4], [4., 0.]);
+        assert_eq!(
+            planar_uvs(&co, &m.loop_verts, [0., 1., 0.], [0., 1., 0.], None),
+            None
+        );
+        let mut uv = vec![1.0f32, 0.5];
+        transform_uvs(
+            &mut uv,
+            [2.0, 2.0],
+            std::f64::consts::FRAC_PI_2,
+            [0.0, 0.0],
+            [0.5, 0.5],
+        );
+        assert!((uv[0] - 0.5).abs() < 1e-6 && (uv[1] - 1.5).abs() < 1e-6);
     }
 
     #[test]

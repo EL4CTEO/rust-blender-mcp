@@ -646,3 +646,233 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn material_mapping_linked_policy_replace_and_uv_transform_audit() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let eval = |mcp: &mut Mcp, code: &str| -> String {
+        mcp.ok("exec", json!({"code": code, "read_only": true}))
+            .text
+    };
+    mcp.ok(
+        "exec",
+        json!({"code": "if 'Cube' not in D.objects:\n    bpy.ops.mesh.primitive_cube_add(size=2)\n    C.active_object.name = 'Cube'\nimg = D.images.new('E2E_Checker', 16, 16)\nimg.generated_type = 'UV_GRID'\nm = D.meshes.new('E2E_NoUv')\nm.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\nC.scene.collection.objects.link(D.objects.new('E2E_NoUv', m))\nlen(D.objects['Cube'].data.polygons)"}),
+    );
+
+    // Texture tiling through one Texture Coordinate -> Mapping chain.
+    let mapped = mcp.ok(
+        "material",
+        json!({"name": "E2E_Mapped", "textures": {"base_color": "E2E_Checker"},
+               "uv_scale": [2.0, 3.0], "objects": ["Cube"]}),
+    );
+    assert_eq!(
+        mapped.data["mapping"]["scale"],
+        json!([2.0, 3.0, 1.0]),
+        "{}",
+        mapped.text
+    );
+    assert!(mapped.text.contains("scale 2 x 3"), "{}", mapped.text);
+    let wiring = eval(
+        &mut mcp,
+        "t = D.materials['E2E_Mapped'].node_tree\nmp = [n for n in t.nodes if n.bl_idname == 'ShaderNodeMapping']\nimg = [n for n in t.nodes if n.bl_idname == 'ShaderNodeTexImage'][0]\n(len(mp), tuple(round(v, 4) for v in mp[0].inputs['Scale'].default_value), img.inputs['Vector'].links[0].from_node == mp[0], mp[0].inputs['Vector'].links[0].from_node.bl_idname)",
+    );
+    assert!(
+        wiring.contains("(1, (2.0, 3.0, 1.0), True, 'ShaderNodeTexCoord')"),
+        "{wiring}"
+    );
+    let retiled = mcp.ok(
+        "material",
+        json!({"name": "E2E_Mapped", "uv_scale": [4.0, 4.0], "uv_rotation": 45.0}),
+    );
+    assert_eq!(retiled.data["mapping"]["scale"], json!([4.0, 4.0, 1.0]));
+    assert!(
+        eval(
+            &mut mcp,
+            "len([n for n in D.materials['E2E_Mapped'].node_tree.nodes if n.bl_idname == 'ShaderNodeMapping'])"
+        )
+        .contains('1')
+    );
+
+    // Values aimed at a texture-driven input.
+    let refused = mcp.call(
+        "material",
+        json!({"name": "E2E_Mapped", "base_color": [1.0, 0.0, 0.0], "linked_policy": "error"}),
+    );
+    assert!(
+        refused.error
+            && refused.text.contains("Base Color")
+            && refused.text.contains("linked_policy=unlink"),
+        "{}",
+        refused.text
+    );
+    let bad_policy = mcp.call(
+        "material",
+        json!({"name": "E2E_Mapped", "roughness": 0.5, "linked_policy": "maybe"}),
+    );
+    assert!(
+        bad_policy.error && bad_policy.text.contains("warn, error, unlink"),
+        "{}",
+        bad_policy.text
+    );
+    let warned = mcp.ok(
+        "material",
+        json!({"name": "E2E_Mapped", "base_color": [0.0, 1.0, 0.0]}),
+    );
+    assert!(
+        warned.text.contains("Warning: Base Color is driven by"),
+        "{}",
+        warned.text
+    );
+    let linked = "b = D.materials['E2E_Mapped'].node_tree.nodes['Principled BSDF'].inputs['Base Color']\n(b.is_linked, tuple(round(v, 3) for v in b.default_value))";
+    assert!(eval(&mut mcp, linked).contains("(True, (0.0, 1.0, 0.0, 1.0))"));
+    let unlinked = mcp.ok(
+        "material",
+        json!({"name": "E2E_Mapped", "base_color": [1.0, 0.0, 0.0], "linked_policy": "unlink"}),
+    );
+    assert_eq!(
+        unlinked.data["unlinked"],
+        json!(["Base Color"]),
+        "{}",
+        unlinked.text
+    );
+    assert!(eval(&mut mcp, linked).contains("(False, (1.0, 0.0, 0.0, 1.0))"));
+
+    // Swap one material for another, keeping slot indices.
+    mcp.ok(
+        "material",
+        json!({"name": "MatA", "base_color": [0.8, 0.1, 0.1], "objects": ["Cube"]}),
+    );
+    mcp.ok(
+        "material",
+        json!({"name": "MatB", "base_color": [0.1, 0.1, 0.8]}),
+    );
+    let swapped = mcp.ok(
+        "material",
+        json!({"action": "replace", "name": "MatA", "replace_with": "MatB", "objects": ["Cube"]}),
+    );
+    assert_eq!(
+        swapped.data["replaced"],
+        json!([{"object": "Cube", "slot": 0}]),
+        "{}",
+        swapped.text
+    );
+    assert!(
+        eval(
+            &mut mcp,
+            "[s.material.name for s in D.objects['Cube'].material_slots]"
+        )
+        .contains("['MatB']")
+    );
+    let unused = mcp.ok(
+        "material",
+        json!({"action": "replace", "name": "MatA", "replace_with": "MatB"}),
+    );
+    assert!(unused.text.contains("nothing replaced"), "{}", unused.text);
+    let missing = mcp.call(
+        "material",
+        json!({"action": "replace", "name": "MatA", "replace_with": "NoSuchMat"}),
+    );
+    assert!(missing.error, "{}", missing.text);
+
+    // Image listing is read-only; colour spaces are validated.
+    let listed = mcp.ok("material", json!({"action": "textures", "mode": "list"}));
+    assert!(!listed.text.contains("changes:"), "{}", listed.text);
+    let checker = listed.data["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "E2E_Checker")
+        .cloned()
+        .unwrap_or_else(|| panic!("E2E_Checker missing: {}", listed.text));
+    assert_eq!(checker["size"], json!([16, 16]));
+    assert_eq!(checker["packed"], false);
+    assert_eq!(checker["missing"], false);
+    assert_eq!(checker["source"], "GENERATED");
+    assert!(checker["users"].as_i64().unwrap() >= 1);
+    let wrong_space = mcp.call(
+        "material",
+        json!({"action": "textures", "mode": "set_colorspace", "images": ["E2E_Check*"], "colorspace": "Nope"}),
+    );
+    assert!(
+        wrong_space.error && wrong_space.text.contains("Non-Color"),
+        "{}",
+        wrong_space.text
+    );
+    let spaced = mcp.ok(
+        "material",
+        json!({"action": "textures", "mode": "set_colorspace", "images": ["E2E_Check*"], "colorspace": "Non-Color"}),
+    );
+    assert_eq!(spaced.data["changed"], json!(["E2E_Checker"]));
+    assert_eq!(spaced.data["images"][0]["colorspace"], "Non-Color");
+
+    // Planar projection in metres, then a transform of the existing UVs.
+    let bounds = "uv = [c.vector[:] for c in D.objects['Cube'].data.uv_layers.active.uv]\ntuple(round(f(p[i] for p in uv), 3) for i in (0, 1) for f in (min, max))";
+    let planar = mcp.ok(
+        "uv",
+        json!({"objects": ["Cube"], "method": "planar", "axis": "z", "physical_scale": [1.0, 1.0]}),
+    );
+    assert!(
+        planar.text.contains("one tile = 1 x 1 m"),
+        "{}",
+        planar.text
+    );
+    assert!(
+        eval(&mut mcp, bounds).contains("(-1.0, 1.0, -1.0, 1.0)"),
+        "{}",
+        eval(&mut mcp, bounds)
+    );
+    mcp.ok(
+        "uv",
+        json!({"objects": ["Cube"], "method": "transform", "scale": [2.0, 2.0], "rotation": 90.0}),
+    );
+    // u, v in [-1, 1] scaled by 2 about 0.5 -> [-3, 1]; rotated 90 degrees.
+    let turned = eval(&mut mcp, bounds);
+    assert!(turned.contains("(-0.5, 3.5, -2.5, 1.5)"), "{turned}");
+    let nothing = mcp.call("uv", json!({"objects": ["Cube"], "method": "transform"}));
+    assert!(nothing.error, "{}", nothing.text);
+
+    // Copy the layout onto a UV-less copy of the cube.
+    mcp.ok(
+        "exec",
+        json!({"code": "c = D.objects['Cube'].copy()\nc.data = c.data.copy()\nc.name = 'E2E_CubeCopy'\nwhile c.data.uv_layers:\n    c.data.uv_layers.remove(c.data.uv_layers[0])\nC.scene.collection.objects.link(c)"}),
+    );
+    let copied = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_CubeCopy"], "method": "transfer", "source": "Cube"}),
+    );
+    assert!(copied.text.contains("copied from Cube"), "{}", copied.text);
+    let copy_bounds = bounds.replace("'Cube'", "'E2E_CubeCopy'");
+    assert!(
+        eval(&mut mcp, &copy_bounds).contains("(-0.5, 3.5, -2.5, 1.5)"),
+        "{}",
+        eval(&mut mcp, &copy_bounds)
+    );
+
+    // Read-only audit.
+    let audit = mcp.ok(
+        "uv",
+        json!({"objects": ["Cube", "E2E_NoUv"], "method": "audit"}),
+    );
+    assert!(!audit.text.contains("changes:"), "{}", audit.text);
+    let cube = &audit.data["objects"][0];
+    assert_eq!(cube["object"], "Cube");
+    assert_eq!(cube["has_uv"], true);
+    assert_eq!(cube["faces"], 6);
+    // A top-down projection squashes the four side faces to lines.
+    assert_eq!(cube["zero_area_faces"], 4, "{}", audit.text);
+    assert!(cube["islands_outside"].as_u64().unwrap() >= 1);
+    assert_eq!(cube["has_custom_normals"], false);
+    assert!(cube["corner_normals"]["flat_corners"].as_u64().is_some());
+    let bare = &audit.data["objects"][1];
+    assert_eq!(bare["has_uv"], false);
+    assert_eq!(bare["issues"], json!(["no UV layer"]));
+    let everything = mcp.ok("uv", json!({"objects": [], "method": "audit"}));
+    assert!(
+        everything.data["objects"].as_array().unwrap().len() >= 3,
+        "{}",
+        everything.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
