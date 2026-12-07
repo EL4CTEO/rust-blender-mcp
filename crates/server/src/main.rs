@@ -45,6 +45,9 @@ struct Opts {
     /// Only talk to the Blender process with this pid.
     #[arg(long, global = true)]
     pid: Option<u32>,
+    /// Start launched Blender instances with --factory-startup (skips user addons and startup file).
+    #[arg(long, env = "BMCP_FACTORY_STARTUP", global = true)]
+    factory_startup: bool,
 }
 
 #[derive(Subcommand)]
@@ -89,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
         read_only: cli.opts.read_only,
         blender: cli.opts.blender.clone(),
         pid: cli.opts.pid,
+        factory_startup: cli.opts.factory_startup,
     };
     let sessions = Arc::new(Sessions::new(cfg));
     match cli.command.unwrap_or(Command::Serve) {
@@ -102,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Uninstall => setup::uninstall(cli.opts.blender.as_deref())?,
         Command::Doctor => setup::doctor(cli.opts.blender.as_deref(), cli.opts.exec).await?,
         Command::Launch { file } => {
-            let client = sessions.launch(false, file.as_deref()).await?;
+            let client = sessions.launch(false, file.as_deref(), false).await?;
             println!(
                 "Blender {} is running (pid {}).",
                 client.ack.blender_version, client.info.pid
@@ -127,7 +131,7 @@ async fn main() -> anyhow::Result<()> {
             let op: Op = serde_json::from_str(&op).context("parsing the operation JSON")?;
             let client = match sessions.client().await {
                 Ok(c) => c,
-                Err(_) if launch => sessions.launch(true, None).await?,
+                Err(_) if launch => sessions.launch(true, None, false).await?,
                 Err(e) => return Err(e),
             };
             let started = std::time::Instant::now();

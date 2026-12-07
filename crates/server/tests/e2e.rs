@@ -646,3 +646,22 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn headless_launch_supports_factory_startup() {
+    let mut mcp = Mcp::start();
+    let launched = mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    assert!(launched.text.contains("headless"), "{}", launched.text);
+    mcp.ok("scene", json!({}));
+    mcp.ok("session", json!({"action": "close"}));
+    drop(mcp);
+
+    let mut flagged = Mcp::start_with(&["--factory-startup"]);
+    let launched = flagged.ok("session", json!({"action": "launch", "headless": true}));
+    assert!(launched.text.contains("headless"), "{}", launched.text);
+    flagged.ok("session", json!({"action": "close"}));
+}

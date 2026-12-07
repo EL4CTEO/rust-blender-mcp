@@ -16,6 +16,7 @@ pub struct Config {
     pub read_only: bool,
     pub blender: Option<PathBuf>,
     pub pid: Option<u32>,
+    pub factory_startup: bool,
 }
 
 pub struct Sessions {
@@ -355,7 +356,12 @@ impl Sessions {
     }
 
     /// Starts Blender with the bridge loaded and makes it the active instance.
-    pub async fn launch(&self, headless: bool, file: Option<&str>) -> anyhow::Result<Arc<Client>> {
+    pub async fn launch(
+        &self,
+        headless: bool,
+        file: Option<&str>,
+        factory_startup: bool,
+    ) -> anyhow::Result<Arc<Client>> {
         let _lifecycle = self.lifecycle.lock().await;
         if let Some(pid) = self.cfg.pid {
             bail!(
@@ -387,6 +393,9 @@ impl Sessions {
         let mut cmd = tokio::process::Command::new(&blender);
         if headless {
             cmd.arg("--background");
+        }
+        if factory_startup || self.cfg.factory_startup {
+            cmd.arg("--factory-startup");
         }
         if let Some(f) = file {
             cmd.arg(f);

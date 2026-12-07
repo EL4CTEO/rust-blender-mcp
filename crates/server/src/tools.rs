@@ -62,6 +62,9 @@ pub struct SessionArgs {
     /// For launch: a .blend file to open.
     #[serde(default)]
     pub file: Option<String>,
+    /// For launch: pass --factory-startup to skip user addons and startup file. Default false.
+    #[serde(default)]
+    pub factory_startup: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -626,7 +629,7 @@ impl BlenderServer {
             },
             SessionAction::Launch => match self
                 .sessions
-                .launch(args.headless, args.file.as_deref())
+                .launch(args.headless, args.file.as_deref(), args.factory_startup)
                 .await
             {
                 Ok(c) => text_result(format!("Launched and active: {}", describe(&c))),
