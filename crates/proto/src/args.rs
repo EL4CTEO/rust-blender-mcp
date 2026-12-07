@@ -941,15 +941,41 @@ pub struct StageArgs {
     /// Focal length in mm (default 50).
     #[serde(default)]
     pub lens: Option<f64>,
+    /// Keep vertical lines strictly vertical (architectural 2-point perspective):
+    /// levels the camera pitch to horizontal and shifts lens shift_y to keep
+    /// the framed subject centered.
+    #[serde(default)]
+    pub two_point: bool,
+    /// Camera clipping range [clip_start, clip_end] in scene units.
+    #[serde(default)]
+    pub clip: Option<[f64; 2]>,
+    /// Camera lens shift [shift_x, shift_y]. Overrides the shift_y computed by
+    /// two_point when both are given.
+    #[serde(default)]
+    pub shift: Option<[f64; 2]>,
+    /// Depth-of-field focus distance in scene units (enables DOF on the camera).
+    #[serde(default)]
+    pub dof_distance: Option<f64>,
+    /// Depth-of-field aperture f-stop (enables DOF on the camera; lower = shallower focus).
+    #[serde(default)]
+    pub dof_fstop: Option<f64>,
     /// studio (three soft area lights), sun (sun plus sky colour), or none
     /// (remove the stage lights).
     #[serde(default)]
     pub lighting: Option<String>,
-    /// World background colour [r, g, b].
+    /// World background colour [r, g, b]. Mutually exclusive with `hdri`.
     #[serde(default)]
     pub world: Option<Vec<f64>>,
     #[serde(default)]
     pub world_strength: Option<f64>,
+    /// Local HDRI/environment image path (.hdr, .exr, .png, ...) or existing
+    /// image datablock name for World lighting. Mutually exclusive with `world`.
+    #[serde(default)]
+    pub hdri: Option<String>,
+    /// World HDRI Z rotation in degrees. Works with `hdri` or on an existing
+    /// HDRI world that has a Mapping node.
+    #[serde(default)]
+    pub hdri_rotation: Option<f64>,
     /// plane (a large floor under the targets), shadow_catcher (invisible
     /// floor that only shows shadows, with a transparent background), or none.
     #[serde(default)]
@@ -962,6 +988,15 @@ pub struct StageArgs {
     /// [width, height] in pixels.
     #[serde(default)]
     pub resolution: Option<[u32; 2]>,
+    /// Colour-management view transform (e.g. AgX, Filmic, Standard, Khronos PBR Neutral).
+    #[serde(default)]
+    pub view_transform: Option<String>,
+    /// Colour-management exposure in EV stops.
+    #[serde(default)]
+    pub exposure: Option<f64>,
+    /// Colour-management look (e.g. "None", "AgX - Medium High Contrast", "AgX - Punchy").
+    #[serde(default)]
+    pub look: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

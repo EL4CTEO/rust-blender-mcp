@@ -95,21 +95,25 @@ fn color3(v: &[f64], what: &str) -> Result<[f64; 3], OpErr> {
     Ok([v[0], v[1], v[2]])
 }
 
+fn ensure_world<'py>(py: Python<'py>) -> PyResult<Obj<'py>> {
+    let bpy = bpy(py)?;
+    let scene = bpy.path("context.scene")?;
+    match scene.opt("world")? {
+        Some(w) => Ok(w),
+        None => {
+            let w = bpy.path("data.worlds")?.call_method1("new", ("World",))?;
+            scene.setattr("world", &w)?;
+            Ok(w)
+        }
+    }
+}
+
 fn set_world(
     py: Python<'_>,
     color: Option<[f64; 3]>,
     strength: Option<f64>,
 ) -> Result<String, OpErr> {
-    let bpy = bpy(py)?;
-    let scene = bpy.path("context.scene")?;
-    let world = match scene.opt("world")? {
-        Some(w) => w,
-        None => {
-            let w = bpy.path("data.worlds")?.call_method1("new", ("World",))?;
-            scene.setattr("world", &w)?;
-            w
-        }
-    };
+    let world = ensure_world(py)?;
     let (tree, label) = nodes::resolve(
         py,
         &format!("world:{}", world.string("name")?),
@@ -133,7 +137,7 @@ fn set_world(
         }
         (None, None) => {
             return Err(invalid(
-                "the world has no Background node to set the strength of; give a world colour too",
+                "the world has no Background node to set the strength of; give a world colour or hdri too",
             ));
         }
     };
@@ -151,20 +155,221 @@ fn set_world(
     })
 }
 
+fn set_world_hdri(
+    py: Python<'_>,
+    path: &str,
+    rotation_deg: Option<f64>,
+    strength: Option<f64>,
+) -> Result<String, OpErr> {
+    let data = bpy(py)?.g("data")?;
+    let is_existing = !data.g("images")?.call_method1("get", (path,))?.is_none();
+    if !is_existing && !std::path::Path::new(path).exists() {
+        return Err(invalid(format!("hdri file not found: {path}")));
+    }
+    let world = ensure_world(py)?;
+    let (tree, label) = nodes::resolve(
+        py,
+        &format!("world:{}", world.string("name")?),
+        true,
+        "ShaderNodeTree",
+    )?;
+    let rot_deg = rotation_deg.unwrap_or(0.0);
+    let rot_rad = rot_deg.to_radians();
+    let strength = strength.unwrap_or(1.0);
+    let spec: NodeSpec = serde_json::from_value(json!({
+        "nodes": [
+            {"id": "Coordinates", "type": "ShaderNodeTexCoord"},
+            {"id": "Mapping", "type": "ShaderNodeMapping",
+             "inputs": {"Rotation": [0.0, 0.0, rot_rad]}},
+            {"id": "Environment", "type": "ShaderNodeTexEnvironment",
+             "props": {"image": path}},
+            {"id": "Background", "type": "ShaderNodeBackground",
+             "inputs": {"Strength": strength}},
+            {"id": "World Output", "type": "ShaderNodeOutputWorld"}
+        ],
+        "links": [
+            ["Coordinates", "Generated", "Mapping", "Vector"],
+            ["Mapping", "Vector", "Environment", "Vector"],
+            ["Environment", "Color", "Background", "Color"],
+            ["Background", "Background", "World Output", "Surface"]
+        ]
+    }))
+    .expect("hdri world spec is valid");
+    nodes::apply(py, &tree, &label, &spec, true)?;
+    Ok(format!(
+        "world HDRI '{}' (rot {} deg, strength {})",
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path),
+        num(rot_deg),
+        num(strength)
+    ))
+}
+
+fn set_world_hdri_rotation(py: Python<'_>, rotation_deg: f64) -> Result<String, OpErr> {
+    let scene = bpy(py)?.path("context.scene")?;
+    let world = scene
+        .opt("world")?
+        .ok_or_else(|| invalid("scene has no world to rotate; pass hdri=... first"))?;
+    let (tree, label) = nodes::resolve(
+        py,
+        &format!("world:{}", world.string("name")?),
+        false,
+        "ShaderNodeTree",
+    )?;
+    let mapping =
+        crate::ops::material::find_node(&tree, "ShaderNodeMapping")?.ok_or_else(|| {
+            invalid("the world has no Mapping node to rotate; pass hdri=... to build an HDRI world")
+        })?;
+    let spec: NodeSpec = serde_json::from_value(json!({
+        "nodes": [{
+            "id": mapping.string("name")?,
+            "inputs": {"Rotation": [0.0, 0.0, rotation_deg.to_radians()]}
+        }]
+    }))
+    .expect("hdri rotation spec is valid");
+    nodes::apply(py, &tree, &label, &spec, false)?;
+    Ok(format!("world HDRI rotation {} deg", num(rotation_deg)))
+}
+
+fn sensor_ref(cam: &Obj<'_>) -> PyResult<f64> {
+    if cam.string("sensor_fit").unwrap_or_default() == "VERTICAL" {
+        cam.f("sensor_height")
+    } else {
+        cam.f("sensor_width")
+    }
+}
+
+fn apply_two_point(
+    py: Python<'_>,
+    cam_obj: &Obj<'_>,
+    cam_data: &Obj<'_>,
+    pos: V3,
+    target: V3,
+) -> Result<f64, OpErr> {
+    let dx = target[0] - pos[0];
+    let dy = target[1] - pos[1];
+    let dz = target[2] - pos[2];
+    let d_horiz = (dx * dx + dy * dy).sqrt();
+    if d_horiz < 1e-6 {
+        return Err(invalid(
+            "two_point cannot be used with a straight-down or straight-up camera",
+        ));
+    }
+    cam_obj.setattr(
+        "matrix_world",
+        look_at(py, pos, [target[0], target[1], pos[2]])?,
+    )?;
+    let lens = cam_data.f("lens")?;
+    let sensor = sensor_ref(cam_data)?.max(1e-6);
+    let shift_y = (dz / d_horiz) * (lens / sensor);
+    cam_data.setattr("shift_y", shift_y)?;
+    Ok(shift_y)
+}
+
+fn enum_choices(obj: &Obj<'_>, prop: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(props) = obj.path("bl_rna.properties") else {
+        return out;
+    };
+    let Ok(p) = props.get_item(prop) else {
+        return out;
+    };
+    let Ok(items) = p.g("enum_items") else {
+        return out;
+    };
+    if let Ok(iter) = items.each() {
+        for item in iter {
+            if let Ok(id) = item.string("identifier") {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn apply_camera_tuning(
+    cam_data: &Obj<'_>,
+    a: &StageArgs,
+    default_focus_dist: Option<f64>,
+    done: &mut Vec<String>,
+) -> Result<(), OpErr> {
+    if let Some([near, far]) = a.clip {
+        cam_data.setattr("clip_start", near)?;
+        cam_data.setattr("clip_end", far)?;
+        done.push(format!("clip [{}, {}]", num(near), num(far)));
+    }
+    if let Some([sx, sy]) = a.shift {
+        cam_data.setattr("shift_x", sx)?;
+        cam_data.setattr("shift_y", sy)?;
+        done.push(format!("shift [{}, {}]", num(sx), num(sy)));
+    }
+    if a.dof_distance.is_some() || a.dof_fstop.is_some() {
+        let dof = cam_data.g("dof")?;
+        dof.setattr("use_dof", true)?;
+        let focus = a.dof_distance.or(default_focus_dist);
+        if let Some(d) = focus {
+            dof.setattr("focus_distance", d)?;
+        }
+        if let Some(fstop) = a.dof_fstop {
+            dof.setattr("aperture_fstop", fstop.max(0.1))?;
+        }
+        done.push(format!(
+            "DOF (focus {}, f/{})",
+            num(dof.f("focus_distance")?),
+            num(dof.f("aperture_fstop")?)
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
+    let has_cam_tuning = a.lens.is_some()
+        || a.two_point
+        || a.clip.is_some()
+        || a.shift.is_some()
+        || a.dof_distance.is_some()
+        || a.dof_fstop.is_some();
+    let has_color_mgmt = a.view_transform.is_some() || a.exposure.is_some() || a.look.is_some();
     if a.camera.is_none()
+        && !has_cam_tuning
         && a.lighting.is_none()
         && a.world.is_none()
         && a.world_strength.is_none()
+        && a.hdri.is_none()
+        && a.hdri_rotation.is_none()
         && a.ground.is_none()
         && a.engine.is_none()
         && a.samples.is_none()
         && a.resolution.is_none()
+        && !has_color_mgmt
     {
         return Err(invalid(
-            "nothing to do: give camera, lighting, world, ground, engine, samples or resolution",
+            "nothing to do: give camera, lens, two_point, clip, shift, dof_distance, dof_fstop, lighting, world, hdri, hdri_rotation, ground, engine, samples, resolution, view_transform, exposure or look",
         ));
     }
+    if a.world.is_some() && a.hdri.is_some() {
+        return Err(invalid(
+            "give either world (solid colour) or hdri, not both",
+        ));
+    }
+    if let Some([near, far]) = a.clip
+        && (near <= 0.0 || far <= near)
+    {
+        return Err(invalid("clip requires [near, far] with 0 < near < far"));
+    }
+    if let Some(d) = a.dof_distance
+        && d <= 0.0
+    {
+        return Err(invalid("dof_distance must be > 0"));
+    }
+    if let Some(f) = a.dof_fstop
+        && f <= 0.0
+    {
+        return Err(invalid("dof_fstop must be > 0"));
+    }
+
     let bpy = bpy(py)?;
     let data = bpy.g("data")?;
     let scene = bpy.path("context.scene")?;
@@ -200,6 +405,33 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
             let _ = eevee.setattr("taa_render_samples", samples.max(1));
         }
         done.push(format!("{samples} samples"));
+    }
+    if has_color_mgmt {
+        let vs = scene.g("view_settings")?;
+        if let Some(vt) = &a.view_transform {
+            if vs.setattr("view_transform", vt.as_str()).is_err() {
+                let choices = enum_choices(&vs, "view_transform");
+                return Err(invalid(format!(
+                    "unknown view_transform '{vt}' (available: {})",
+                    choices.join(", ")
+                )));
+            }
+            done.push(format!("view_transform {vt}"));
+        }
+        if let Some(look) = &a.look {
+            if vs.setattr("look", look.as_str()).is_err() {
+                let choices = enum_choices(&vs, "look");
+                return Err(invalid(format!(
+                    "unknown look '{look}' (available: {})",
+                    choices.join(", ")
+                )));
+            }
+            done.push(format!("look {look}"));
+        }
+        if let Some(exp) = a.exposure {
+            vs.setattr("exposure", exp)?;
+            done.push(format!("exposure {} EV", num(exp)));
+        }
     }
 
     // The subject: named targets, or everything visible that is not stage gear.
@@ -252,6 +484,11 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
         };
 
         if a.camera.is_some() {
+            if a.two_point && (view[0] * view[0] + view[1] * view[1]).sqrt() < 1e-6 {
+                return Err(invalid(
+                    "two_point cannot be used with a straight-down or straight-up camera",
+                ));
+            }
             remove(py, &["Stage_Camera"])?;
             let cam = data.g("cameras")?.call_method1("new", ("Stage_Camera",))?;
             let lens = a.lens.unwrap_or(50.0).clamp(1.0, 5000.0);
@@ -281,17 +518,37 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
                     .max(depth + dot(rel, right).abs() / tan_x)
                     .max(depth + dot(rel, up).abs() / tan_y);
             }
-            let dist = (dist * 1.1).max(r * 0.2 + 0.05);
+            let mut dist = (dist * 1.1).max(r * 0.2 + 0.05);
+            if a.two_point {
+                let h_len = (view[0] * view[0] + view[1] * view[1]).sqrt();
+                dist /= h_len.max(0.25);
+            }
             cam.setattr("clip_start", ((dist - r) * 0.05).clamp(0.001, 0.1))?;
             cam.setattr("clip_end", ((dist + r) * 4.0).max(100.0))?;
             let o = place(py, "Stage_Camera", &cam)?;
-            o.setattr("matrix_world", look_at(py, add(c, view, dist), c)?)?;
+            let pos = add(c, view, dist);
+            let two_point_shift = if a.two_point {
+                Some(apply_two_point(py, &o, &cam, pos, c)?)
+            } else {
+                o.setattr("matrix_world", look_at(py, pos, c)?)?;
+                None
+            };
             scene.setattr("camera", &o)?;
-            done.push(format!(
-                "camera Stage_Camera ({} mm) {} from the subject",
-                num(lens),
-                num(dist)
-            ));
+            if let Some(sy) = two_point_shift {
+                done.push(format!(
+                    "camera Stage_Camera ({} mm, 2-point shift_y={}) {} from the subject",
+                    num(lens),
+                    num(sy),
+                    num(dist)
+                ));
+            } else {
+                done.push(format!(
+                    "camera Stage_Camera ({} mm) {} from the subject",
+                    num(lens),
+                    num(dist)
+                ));
+            }
+            apply_camera_tuning(&cam, a, Some(dist), &mut done)?;
         }
 
         if let Some(lighting) = &a.lighting {
@@ -342,7 +599,7 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
                     let sun = light(py, "Stage_Sun", "SUN", add(c, key_dir, d), c, 3.5)?;
                     sun.setattr("angle", 3.0f64.to_radians())?;
                     done.push("sun light (Stage_Sun)".into());
-                    if a.world.is_none() {
+                    if a.world.is_none() && a.hdri.is_none() {
                         done.push(set_world(
                             py,
                             Some([0.55, 0.7, 1.0]),
@@ -411,17 +668,122 @@ pub fn run(py: Python<'_>, a: &StageArgs) -> OpResult {
         }
     }
 
+    // Tune the existing active camera when camera=... was not passed.
+    if a.camera.is_none() && has_cam_tuning {
+        let cam_obj = scene.opt("camera")?.ok_or_else(|| {
+            invalid("no active scene camera to adjust; pass camera=... to create one")
+        })?;
+        let cam_data = cam_obj.g("data")?;
+        if let Some(lens) = a.lens {
+            let lens = lens.clamp(1.0, 5000.0);
+            cam_data.setattr("lens", lens)?;
+            done.push(format!("lens {} mm", num(lens)));
+        }
+        let default_focus = if a.two_point {
+            let pos = crate::ops::util::translation(&cam_obj)?;
+            if let Some(b) = &subject {
+                let c = b.center();
+                let sy = apply_two_point(py, &cam_obj, &cam_data, pos, c)?;
+                done.push(format!(
+                    "camera {} 2-point (shift_y={})",
+                    cam_obj.string("name")?,
+                    num(sy)
+                ));
+                Some(
+                    ((pos[0] - c[0]).powi(2) + (pos[1] - c[1]).powi(2) + (pos[2] - c[2]).powi(2))
+                        .sqrt(),
+                )
+            } else {
+                // Level pitch while keeping current heading when there is no subject.
+                let mw = cam_obj.g("matrix_world")?;
+                let row0 = mw.get_item(0)?;
+                let row1 = mw.get_item(1)?;
+                let fwd = [
+                    -row0.get_item(2)?.extract::<f64>()?,
+                    -row1.get_item(2)?.extract::<f64>()?,
+                ];
+                if (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt() < 1e-6 {
+                    return Err(invalid(
+                        "two_point cannot level a straight-down or straight-up camera",
+                    ));
+                }
+                cam_obj.setattr(
+                    "matrix_world",
+                    look_at(py, pos, [pos[0] + fwd[0], pos[1] + fwd[1], pos[2]])?,
+                )?;
+                done.push(format!(
+                    "camera {} leveled to 2-point",
+                    cam_obj.string("name")?
+                ));
+                None
+            }
+        } else {
+            None
+        };
+        apply_camera_tuning(&cam_data, a, default_focus, &mut done)?;
+    }
+
     let sun_set_world = a.world.is_none()
+        && a.hdri.is_none()
         && a.lighting
             .as_deref()
             .is_some_and(|l| matches!(l.trim().to_lowercase().as_str(), "sun" | "outdoor"));
-    if a.world.is_some() || (a.world_strength.is_some() && !sun_set_world) {
-        let color = match &a.world {
-            Some(c) => Some(color3(c, "world")?),
-            None => None,
-        };
-        done.push(set_world(py, color, a.world_strength)?);
+    if let Some(hdri) = &a.hdri {
+        done.push(set_world_hdri(py, hdri, a.hdri_rotation, a.world_strength)?);
+    } else {
+        if let Some(rot) = a.hdri_rotation {
+            done.push(set_world_hdri_rotation(py, rot)?);
+        }
+        if a.world.is_some() || (a.world_strength.is_some() && !sun_set_world) {
+            let color = match &a.world {
+                Some(c) => Some(color3(c, "world")?),
+                None => None,
+            };
+            done.push(set_world(py, color, a.world_strength)?);
+        }
     }
+
     update(py);
-    Ok(Reply::text(format!("Staged: {}.", done.join("; "))))
+
+    // Structured receipt of the resulting camera, world, color management, and render state.
+    let camera_meta = if let Some(cam_obj) = scene.opt("camera")? {
+        let cam_data = cam_obj.g("data")?;
+        let pos = crate::ops::util::translation(&cam_obj)?;
+        let dof = cam_data.g("dof")?;
+        json!({
+            "name": cam_obj.string("name")?,
+            "location": pos,
+            "lens": cam_data.f("lens")?,
+            "shift": [cam_data.f("shift_x")?, cam_data.f("shift_y")?],
+            "clip": [cam_data.f("clip_start")?, cam_data.f("clip_end")?],
+            "two_point": a.two_point,
+            "dof": {
+                "enabled": dof.b("use_dof")?,
+                "focus_distance": dof.f("focus_distance")?,
+                "aperture_fstop": dof.f("aperture_fstop")?,
+            },
+        })
+    } else {
+        Value::Null
+    };
+    let vs = scene.g("view_settings")?;
+    let meta = json!({
+        "camera": camera_meta,
+        "world": scene.opt("world")?.map(|w| w.string("name")).transpose()?,
+        "color_management": {
+            "view_transform": vs.string("view_transform")?,
+            "look": vs.string("look")?,
+            "exposure": vs.f("exposure")?,
+        },
+        "render": {
+            "engine": render.string("engine")?,
+            "resolution": [render.i("resolution_x")?, render.i("resolution_y")?],
+        },
+    });
+
+    Ok(Reply {
+        text: format!("Staged: {}.", done.join("; ")),
+        data: Some(meta),
+        blobs: Vec::new(),
+    })
 }

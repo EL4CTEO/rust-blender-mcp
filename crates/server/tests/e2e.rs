@@ -646,3 +646,143 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn stage_hdri_twopoint_camera_and_color_management() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // Architectural 2-point camera: strictly vertical camera Y axis and centered target.
+    let staged = mcp.ok(
+        "stage",
+        json!({
+            "targets": ["Cube"],
+            "camera": "iso",
+            "lens": 35.0,
+            "two_point": true,
+            "clip": [0.05, 500.0],
+            "dof_fstop": 2.8,
+            "view_transform": "AgX",
+            "exposure": -0.5,
+            "look": "None"
+        }),
+    );
+    assert!(staged.text.contains("2-point"), "{}", staged.text);
+    let data = &staged.data;
+    assert_eq!(data["camera"]["name"], "Stage_Camera", "{data}");
+    assert_eq!(data["camera"]["two_point"], true, "{data}");
+    assert_eq!(data["camera"]["dof"]["enabled"], true, "{data}");
+    assert_eq!(data["color_management"]["view_transform"], "AgX", "{data}");
+    assert!(
+        (data["color_management"]["exposure"].as_f64().unwrap_or(0.0) - (-0.5)).abs() < 1e-4,
+        "{data}"
+    );
+    let shift_y = data["camera"]["shift"][1].as_f64().unwrap_or(0.0);
+    assert!(
+        shift_y.abs() > 0.05,
+        "expected non-zero two_point shift_y: {data}"
+    );
+
+    // Verify camera local Y is strictly (0, 0, 1) and Cube origin projects dead-center (0.5, 0.5).
+    let check_cam = mcp.ok(
+        "exec",
+        json!({
+            "read_only": true,
+            "code": "from bpy_extras.object_utils import world_to_camera_view\ncam = C.scene.camera\nup = cam.matrix_world.to_3x3() @ mathutils.Vector((0, 1, 0))\nndc = world_to_camera_view(C.scene, cam, D.objects['Cube'].location)\n(round(up.z, 5), round(ndc.x, 4), round(ndc.y, 4), round(cam.data.clip_start, 4), round(cam.data.clip_end, 1), cam.data.dof.use_dof, round(cam.data.dof.aperture_fstop, 2))"
+        }),
+    );
+    assert!(
+        check_cam
+            .text
+            .contains("(1.0, 0.5, 0.5, 0.05, 500.0, True, 2.8)"),
+        "{}",
+        check_cam.text
+    );
+
+    // Tune existing camera in-place without passing `camera`.
+    let tuned = mcp.ok(
+        "stage",
+        json!({
+            "lens": 50.0,
+            "shift": [0.1, -0.2],
+            "dof_distance": 4.25
+        }),
+    );
+    assert!(tuned.text.contains("lens 50 mm"), "{}", tuned.text);
+    let tdata = &tuned.data;
+    assert_eq!(tdata["camera"]["name"], "Stage_Camera", "{tdata}");
+    assert!((tdata["camera"]["lens"].as_f64().unwrap() - 50.0).abs() < 1e-4);
+    assert!((tdata["camera"]["shift"][0].as_f64().unwrap() - 0.1).abs() < 1e-4);
+    assert!((tdata["camera"]["shift"][1].as_f64().unwrap() - (-0.2)).abs() < 1e-4);
+    assert!((tdata["camera"]["dof"]["focus_distance"].as_f64().unwrap() - 4.25).abs() < 1e-4);
+
+    // Create a small test image on disk and load it as a local HDRI world with rotation.
+    let hdri_path =
+        std::env::temp_dir().join(format!("bmcp_stage_hdri_{}.png", std::process::id()));
+    let hdri_s = hdri_path.to_string_lossy().replace('\\', "/");
+    mcp.ok(
+        "exec",
+        json!({
+            "code": format!(
+                "img = D.images.new('TmpHdri', width=8, height=4)\nimg.filepath_raw = '{hdri_s}'\nimg.file_format = 'PNG'\nimg.save()\nD.images.remove(img)"
+            )
+        }),
+    );
+    let hdri_res = mcp.ok(
+        "stage",
+        json!({
+            "hdri": hdri_s,
+            "hdri_rotation": 90.0,
+            "world_strength": 1.75
+        }),
+    );
+    assert!(hdri_res.text.contains("world HDRI"), "{}", hdri_res.text);
+    let rot_only = mcp.ok("stage", json!({"hdri_rotation": 180.0}));
+    assert!(
+        rot_only.text.contains("rotation 180 deg"),
+        "{}",
+        rot_only.text
+    );
+    let check_world = mcp.ok(
+        "exec",
+        json!({
+            "read_only": true,
+            "code": "nt = C.scene.world.node_tree\nm = [n for n in nt.nodes if n.bl_idname == 'ShaderNodeMapping'][0]\nb = [n for n in nt.nodes if n.bl_idname == 'ShaderNodeBackground'][0]\ne = [n for n in nt.nodes if n.bl_idname == 'ShaderNodeTexEnvironment'][0]\n(round(math.degrees(m.inputs['Rotation'].default_value[2]), 1), round(b.inputs['Strength'].default_value, 2), e.image is not None)"
+        }),
+    );
+    assert!(
+        check_world.text.contains("(180.0, 1.75, True)"),
+        "{}",
+        check_world.text
+    );
+    let _ = std::fs::remove_file(&hdri_path);
+
+    // Validation errors.
+    let bad_top = mcp.call("stage", json!({"camera": "top", "two_point": true}));
+    assert!(
+        bad_top.error && bad_top.text.contains("two_point"),
+        "{}",
+        bad_top.text
+    );
+    let bad_both = mcp.call(
+        "stage",
+        json!({"world": [0.1, 0.1, 0.1], "hdri": "/tmp/nope.hdr"}),
+    );
+    assert!(
+        bad_both.error && bad_both.text.contains("not both"),
+        "{}",
+        bad_both.text
+    );
+    let bad_missing = mcp.call(
+        "stage",
+        json!({"hdri": "/tmp/definitely_missing_hdri_99999.hdr"}),
+    );
+    assert!(
+        bad_missing.error && bad_missing.text.contains("not found"),
+        "{}",
+        bad_missing.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+}
