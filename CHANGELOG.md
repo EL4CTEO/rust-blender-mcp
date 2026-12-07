@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `look` has diagnostic shadings: `clay`, `face_orientation` (front blue, back red), `material_id` (a flat colour per material, with the legend in the structured result) and `uv_checker` (a UV grid, naming meshes without UVs). `wireframe` now also works through the scene camera. Every temporary material, image and setting is removed or restored after the capture.
+- `look labels=true` marks each target's centre and name on the picture and returns the 2D positions per view. `crop` zooms into part of the frame at full detail without moving the camera. `clip` overrides the camera's clipping range for one look.
+- `look view=compare` shows two images side by side with an amplified difference heatmap and returns MAE, RMSE, max_diff and the share of changed pixels.
+
 ## 0.2.3
 
 - Render previews work with output formats such as BMP and OpenEXR. Preview encoding restores the scene's output settings.

@@ -170,14 +170,33 @@ impl BlenderServer {
         max_side: u32,
         progress: Option<Progress>,
     ) -> Result<CallToolResult, McpError> {
+        let look = matches!(op, Op::Look(_));
         let reply = match self.call_with(op, progress).await {
             Ok(r) => r,
             Err(e) => return Ok(e),
         };
-        let mut content = vec![ContentBlock::text(reply.text)];
+        let mut text = reply.text;
         let mut data = reply.data;
-        let tiles: Vec<(String, Vec<u8>)> =
+        let mut tiles: Vec<(String, Vec<u8>)> =
             reply.blobs.into_iter().map(|b| (b.name, b.bytes)).collect();
+        if look && !tiles.is_empty() {
+            let (done, line) = tokio::task::spawn_blocking(move || {
+                let line = crate::images::look_overlays(&mut tiles, &mut data, max_side);
+                ((tiles, data), line)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (tiles, data) = done;
+            match line {
+                Ok(Some(line)) => {
+                    text.push('\n');
+                    text.push_str(&line);
+                }
+                Ok(None) => {}
+                Err(e) => return Ok(error_result(format!("{e:#}"))),
+            }
+        }
+        let mut content = vec![ContentBlock::text(text)];
         if !tiles.is_empty() && max_side > 0 {
             let jpeg = tokio::task::spawn_blocking(move || {
                 if tiles.len() == 1 {
@@ -268,7 +287,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "See the scene. Returns one image: several orthographic angles on a labelled sheet (default), the scene camera, the user's viewport, the camera across frames, or image datablocks and files (textures, bakes). Use it after changes to verify shape, placement and materials.",
+        description = "See the scene. Returns one image: several orthographic angles on a labelled sheet (default), the scene camera, the user's viewport, the camera across frames, image datablocks and files (textures, bakes), or a comparison of two images with difference metrics. Diagnostic shadings (clay, face_orientation, material_id, uv_checker, wireframe) expose form, flipped normals, material assignments and UVs; labels names objects in the picture, crop zooms into a detail, clip cuts away near or far geometry. Nothing in the scene changes. Use it after changes to verify shape, placement and materials.",
         annotations(read_only_hint = true)
     )]
     async fn look(

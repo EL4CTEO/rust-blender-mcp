@@ -214,15 +214,30 @@ pub(crate) fn eevee_id(render: &Obj<'_>) -> &'static str {
     }
 }
 
+/// Everything a capture changes or adds, undone once it is over.
+#[derive(Default)]
+struct Scratch<'py> {
+    saved: Saved<'py>,
+    camera: Option<TempCamera<'py>>,
+    wires: Vec<Obj<'py>>,
+    /// Temporary datablocks: (bpy.data collection, datablock).
+    temps: Vec<(&'static str, Obj<'py>)>,
+}
+
 pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
-    let mut saved = Saved::default();
-    let mut camera: Option<TempCamera<'_>> = None;
-    let mut wires: Vec<Obj<'_>> = Vec::new();
+    let mut scratch = Scratch::default();
     let frame0 = scene.i("frame_current")?;
     let ov = ctx::enter(py)?;
-    let result = shoot(py, a, &scene, &mut saved, &mut camera, &mut wires);
+    let result = shoot(py, a, &scene, &mut scratch);
+    let Scratch {
+        saved,
+        camera,
+        wires,
+        temps,
+    } = scratch;
+    // Overrides point at the temporary datablocks: unset them first.
     saved.restore();
     for o in wires {
         let _ = o.g("modifiers").and_then(|m| {
@@ -236,6 +251,11 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     }
     if let Some(cam) = camera {
         cam.remove();
+    }
+    for (collection, block) in temps.into_iter().rev() {
+        let _ = bpy
+            .path("data")
+            .and_then(|d| d.g(collection)?.call_method1("remove", (block,)));
     }
     if scene.i("frame_current").unwrap_or(frame0) != frame0 {
         let _ = scene.call_method1("frame_set", (frame0,));
@@ -270,17 +290,299 @@ fn add_wires<'py>(scene: &Obj<'py>, extent: f64, wires: &mut Vec<Obj<'py>>) -> P
     Ok(skipped)
 }
 
+/// Largest render side a crop may zoom to.
+const MAX_ZOOM_SIDE: f64 = 8192.0;
+/// Most labels returned and drawn per view.
+const MAX_LABELS: usize = 64;
+
+fn check_crop(c: [f64; 4]) -> Result<[f64; 4], crate::error::OpErr> {
+    let ok = c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        && c[2] - c[0] >= 0.01
+        && c[3] - c[1] >= 0.01;
+    if ok {
+        Ok(c)
+    } else {
+        Err(invalid(
+            "crop must be [min_x, min_y, max_x, max_y] with 0 <= min < max <= 1 (x from the left, y from the top) and at least 0.01 wide and tall",
+        ))
+    }
+}
+
+fn check_clip(c: [f64; 2]) -> Result<[f64; 2], crate::error::OpErr> {
+    if c.iter().all(|v| v.is_finite()) && c[0] > 0.0 && c[1] > c[0] {
+        Ok(c)
+    } else {
+        Err(invalid(
+            "clip must be [clip_start, clip_end] in metres with 0 < clip_start < clip_end",
+        ))
+    }
+}
+
+pub(crate) fn shading_name(s: Shading) -> &'static str {
+    match s {
+        Shading::Solid => "solid",
+        Shading::Material => "material",
+        Shading::Rendered => "rendered",
+        Shading::Wireframe => "wireframe",
+        Shading::Xray => "xray",
+        Shading::Clay => "clay",
+        Shading::FaceOrientation => "face_orientation",
+        Shading::MaterialId => "material_id",
+        Shading::UvChecker => "uv_checker",
+    }
+}
+
+/// Shows stored colours as they are, not through the scene's film look.
+fn true_colors<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<()> {
+    let view = scene.g("view_settings")?;
+    saved.try_set(&view, "view_transform", "Standard");
+    saved.try_set(&view, "look", "None");
+    saved.try_set(&view, "exposure", 0.0);
+    saved.try_set(&view, "gamma", 1.0);
+    Ok(())
+}
+
+/// Evenly spread, saturated colours: the i-th of a golden-ratio hue walk.
+fn palette(i: usize) -> [f64; 3] {
+    let h = (0.13 + i as f64 * 0.618_033_988_75).fract() * 6.0;
+    let (s, v) = if (i / 7).is_multiple_of(2) {
+        (0.75, 0.95)
+    } else {
+        (0.55, 0.7)
+    };
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Every material on a rendered object gets a distinct flat colour for the
+/// capture (Workbench draws the viewport display colour). Returns the legend.
+fn material_ids<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<Vec<serde_json::Value>> {
+    let mut mats: Vec<(String, Obj<'py>)> = Vec::new();
+    for o in scene.g("objects")?.each()? {
+        if o.b("hide_render").unwrap_or(false) {
+            continue;
+        }
+        let Ok(slots) = o.g("material_slots") else {
+            continue;
+        };
+        for slot in slots.each()? {
+            if let Some(m) = slot.opt("material")? {
+                let name = m.string("name")?;
+                if !mats.iter().any(|(n, _)| *n == name) {
+                    mats.push((name, m));
+                }
+            }
+        }
+    }
+    // Sorted by name, so the same materials always get the same colours.
+    mats.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut legend = Vec::new();
+    for (i, (name, m)) in mats.iter().enumerate() {
+        let c = palette(i);
+        let lin = (
+            srgb_to_linear(c[0]),
+            srgb_to_linear(c[1]),
+            srgb_to_linear(c[2]),
+            1.0,
+        );
+        if saved.set(m, "diffuse_color", lin).is_err() {
+            continue;
+        }
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8
+        );
+        legend.push(serde_json::json!({"material": name, "color": hex}));
+    }
+    Ok(legend)
+}
+
+/// Finds a socket by identifier (names repeat across a Mix node's types).
+fn socket<'py>(sockets: &Obj<'py>, id: &str) -> PyResult<Obj<'py>> {
+    for s in sockets.each()? {
+        if s.string("identifier")? == id {
+            return Ok(s);
+        }
+    }
+    sockets.get_item(id)
+}
+
+/// A temporary emission material for the whole view layer: face
+/// orientation (front blue, back red) or a UV grid, darkened towards grazing
+/// angles so the form still reads.
+fn diagnostic_material<'py>(
+    py: Python<'py>,
+    kind: Shading,
+    temps: &mut Vec<(&'static str, Obj<'py>)>,
+) -> PyResult<Obj<'py>> {
+    let data = bpy(py)?.g("data")?;
+    let mat = data
+        .g("materials")?
+        .call_method1("new", ("_bmcp_look_diagnostic",))?;
+    temps.push(("materials", mat.clone()));
+    if mat.g("node_tree")?.is_none() {
+        mat.setattr("use_nodes", true)?;
+    }
+    let tree = mat.g("node_tree")?;
+    let nodes = tree.g("nodes")?;
+    nodes.call_method0("clear")?;
+    let links = tree.g("links")?;
+    let link = |from: &Obj<'py>, out: &str, to: &Obj<'py>, input: &str| -> PyResult<()> {
+        links.call_method1(
+            "new",
+            (
+                socket(&from.g("outputs")?, out)?,
+                socket(&to.g("inputs")?, input)?,
+            ),
+        )?;
+        Ok(())
+    };
+    let new = |t: &str| nodes.call_method1("new", (t,));
+    let mix = |blend: &str| -> PyResult<Obj<'py>> {
+        let m = new("ShaderNodeMix")?;
+        m.setattr("data_type", "RGBA")?;
+        m.setattr("blend_type", blend)?;
+        Ok(m)
+    };
+
+    let (base, base_out) = if kind == Shading::UvChecker {
+        let img = data
+            .g("images")?
+            .call_method("new", ("_bmcp_look_uv_grid", 1024, 1024), None)?;
+        temps.push(("images", img.clone()));
+        img.setattr("generated_type", "COLOR_GRID")?;
+        let tex = new("ShaderNodeTexImage")?;
+        tex.setattr("image", img)?;
+        tex.setattr("interpolation", "Closest")?;
+        (tex, "Color")
+    } else {
+        let geo = new("ShaderNodeNewGeometry")?;
+        let pick = mix("MIX")?;
+        socket(&pick.g("inputs")?, "A_Color")?.setattr("default_value", (0.02, 0.12, 1.0, 1.0))?;
+        socket(&pick.g("inputs")?, "B_Color")?.setattr("default_value", (1.0, 0.02, 0.02, 1.0))?;
+        link(&geo, "Backfacing", &pick, "Factor_Float")?;
+        (pick, "Result_Color")
+    };
+    let facing = new("ShaderNodeLayerWeight")?;
+    let shade = mix("MULTIPLY")?;
+    socket(&shade.g("inputs")?, "B_Color")?.setattr("default_value", (0.3, 0.3, 0.3, 1.0))?;
+    link(&facing, "Facing", &shade, "Factor_Float")?;
+    link(&base, base_out, &shade, "A_Color")?;
+    let emit = new("ShaderNodeEmission")?;
+    link(&shade, "Result_Color", &emit, "Color")?;
+    let out = new("ShaderNodeOutputMaterial")?;
+    link(&emit, "Emission", &out, "Surface")?;
+    Ok(mat)
+}
+
+/// Where the targets' centres land in the picture of one view.
+struct Projector<'py> {
+    w2c: Obj<'py>,
+    vector: Obj<'py>,
+    /// Full frame in pixels, before cropping.
+    full: [f64; 2],
+    crop: [f64; 4],
+}
+
+impl<'py> Projector<'py> {
+    fn new(py: Python<'py>, render: &Obj<'py>, crop: [f64; 4]) -> PyResult<Self> {
+        Ok(Self {
+            w2c: py
+                .import("bpy_extras.object_utils")?
+                .getattr("world_to_camera_view")?,
+            vector: py.import("mathutils")?.getattr("Vector")?,
+            full: [render.f("resolution_x")?, render.f("resolution_y")?],
+            crop,
+        })
+    }
+
+    fn project(
+        &self,
+        py: Python<'py>,
+        scene: &Obj<'py>,
+        targets: &[Obj<'py>],
+        view: &str,
+        out: &mut Vec<serde_json::Value>,
+    ) -> PyResult<()> {
+        let Some(cam) = scene.opt("camera")? else {
+            return Ok(());
+        };
+        let c = self.crop;
+        let (cw, ch) = ((c[2] - c[0]) * self.full[0], (c[3] - c[1]) * self.full[1]);
+        let r1 = |v: f64| (v * 10.0).round() / 10.0;
+        let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        for o in targets.iter().take(MAX_LABELS) {
+            let Some(b) = bounds(py, std::slice::from_ref(o))? else {
+                continue;
+            };
+            let p: Vec<f64> = self
+                .w2c
+                .call1((scene, &cam, self.vector.call1((b.center().to_vec(),))?))?
+                .extract()?;
+            let (u, v, depth) = (p[0], 1.0 - p[1], p[2]);
+            let (x, y) = ((u - c[0]) * self.full[0], (v - c[1]) * self.full[1]);
+            let in_view = depth > 0.0 && (0.0..=cw).contains(&x) && (0.0..=ch).contains(&y);
+            out.push(serde_json::json!({
+                "view": view,
+                "object": o.string("name")?,
+                "x": r1(x),
+                "y": r1(y),
+                "u": r4(u),
+                "v": r4(v),
+                "depth": r4(depth),
+                "in_view": in_view,
+            }));
+        }
+        Ok(())
+    }
+}
+
 fn shoot<'py>(
     py: Python<'py>,
     a: &LookArgs,
     scene: &Obj<'py>,
-    saved: &mut Saved<'py>,
-    camera: &mut Option<TempCamera<'py>>,
-    wires: &mut Vec<Obj<'py>>,
+    scratch: &mut Scratch<'py>,
 ) -> OpResult {
     let bpy = bpy(py)?;
     let background: bool = bpy.path("app.background")?.extract()?;
     let size = a.size.unwrap_or(512).clamp(128, 1536) as i64;
+    let crop = a.crop.map(check_crop).transpose()?;
+    let clip = a.clip.map(check_clip).transpose()?;
+    let framed = matches!(
+        a.view,
+        LookView::Camera | LookView::Angles | LookView::Frames
+    );
+    if !framed && (a.labels || crop.is_some() || clip.is_some()) {
+        return Err(invalid(
+            "labels, crop and clip work with view=camera, angles or frames",
+        ));
+    }
+    let Scratch {
+        saved,
+        camera,
+        wires,
+        temps,
+    } = scratch;
     let render = scene.g("render")?;
     let image = render.g("image_settings")?;
     let shading = scene.path("display.shading")?;
@@ -289,7 +591,7 @@ fn shoot<'py>(
     // Stored images keep their alpha, so they go out as PNG. Views of the
     // scene are opaque: JPEG is what the client receives anyway, and Blender
     // writes it faster.
-    let as_png = a.view == LookView::Image;
+    let as_png = matches!(a.view, LookView::Image | LookView::Compare);
     saved.set(&image, "file_format", if as_png { "PNG" } else { "JPEG" })?;
     saved.try_set(&image, "color_mode", "RGB");
     if as_png {
@@ -301,30 +603,109 @@ fn shoot<'py>(
     saved.set(&render, "use_file_extension", true)?;
     saved.try_set(&render, "film_transparent", false);
     let viewport = a.view == LookView::Viewport;
+    // The node-based diagnostics need a render engine that runs materials.
+    let shaded = matches!(
+        a.shading,
+        Shading::Rendered | Shading::FaceOrientation | Shading::UvChecker
+    );
     // With a window, the solid previews are drawn by the viewport's own
     // drawing code instead of a full render: the same picture, without
-    // starting the render pipeline for every view.
-    let offscreen = !viewport && !background && a.shading != Shading::Rendered;
+    // starting the render pipeline for every view. A crop needs the render
+    // border, which only the render pipeline honours.
+    let offscreen = !viewport && !background && !shaded && crop.is_none();
     let mut note = String::new();
-    if !viewport {
+    let mut data = serde_json::Map::new();
+    if !viewport && as_png {
+        // Images are shown as stored; the scene's shading does not apply.
+    } else if !viewport {
         match a.shading {
             Shading::Rendered => saved.set(&render, "engine", eevee_id(&render))?,
+            Shading::FaceOrientation | Shading::UvChecker => {
+                saved.set(&render, "engine", eevee_id(&render))?;
+                if let Ok(eevee) = scene.g("eevee") {
+                    saved.try_set(&eevee, "taa_render_samples", 4);
+                }
+                true_colors(scene, saved)?;
+                let mat = diagnostic_material(py, a.shading, temps)?;
+                for layer in scene.g("view_layers")?.each()? {
+                    saved.set(&layer, "material_override", &mat)?;
+                }
+                if a.shading == Shading::UvChecker {
+                    let mut missing = Vec::new();
+                    for o in scene.g("objects")?.each()? {
+                        if o.string("type")? == "MESH"
+                            && !o.b("hide_render")?
+                            && o.path("data.uv_layers")?.len()? == 0
+                        {
+                            missing.push(o.string("name")?);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        note.push_str(&format!(
+                            " Without UVs (one flat colour): {}.",
+                            missing.join(", ")
+                        ));
+                        data.insert("no_uv".into(), missing.into());
+                    }
+                }
+            }
             other => {
                 saved.set(&render, "engine", "BLENDER_WORKBENCH")?;
                 saved.try_set(&shading, "light", "STUDIO");
-                saved.try_set(
-                    &shading,
-                    "color_type",
-                    if other == Shading::Material {
-                        "TEXTURE"
-                    } else {
-                        "MATERIAL"
-                    },
-                );
+                let color_type = match other {
+                    Shading::Material => "TEXTURE",
+                    Shading::Clay => "SINGLE",
+                    _ => "MATERIAL",
+                };
+                saved.try_set(&shading, "color_type", color_type);
                 saved.try_set(&shading, "show_xray", other == Shading::Xray);
-                saved.try_set(&shading, "show_cavity", true);
+                saved.try_set(&shading, "show_cavity", other != Shading::MaterialId);
                 saved.try_set(&shading, "show_object_outline", true);
+                if other == Shading::Clay {
+                    saved.try_set(&shading, "single_color", (0.8, 0.8, 0.8));
+                    saved.try_set(&shading, "light", "MATCAP");
+                    if saved
+                        .set(&shading, "studio_light", "clay_studio.exr")
+                        .is_err()
+                    {
+                        saved.try_set(&shading, "light", "STUDIO");
+                    }
+                }
+                if other == Shading::MaterialId {
+                    saved.try_set(&shading, "light", "FLAT");
+                    true_colors(scene, saved)?;
+                    let legend = material_ids(scene, saved)?;
+                    if !legend.is_empty() {
+                        let shown: Vec<String> = legend
+                            .iter()
+                            .take(24)
+                            .map(|l| {
+                                format!(
+                                    "{} {}",
+                                    l["material"].as_str().unwrap_or(""),
+                                    l["color"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect();
+                        note.push_str(&format!(
+                            " Material colours: {}{}.",
+                            shown.join(", "),
+                            if legend.len() > shown.len() {
+                                ", ..."
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                    data.insert("materials".into(), legend.into());
+                }
             }
+        }
+        if !matches!(
+            a.shading,
+            Shading::Solid | Shading::Material | Shading::Rendered | Shading::Xray
+        ) {
+            data.insert("shading".into(), shading_name(a.shading).into());
         }
     } else if background {
         return Err(invalid(
@@ -340,11 +721,41 @@ fn shoot<'py>(
     let stem_s = stem.to_string_lossy().replace('\\', "/");
     saved.set(&render, "filepath", &stem_s)?;
 
-    if a.view == LookView::Image {
+    if as_png {
         let png = std::path::PathBuf::from(format!("{stem_s}.png"));
+        if a.view == LookView::Compare {
+            if a.targets.len() != 2 {
+                return Err(invalid(
+                    "view=compare needs exactly two targets: the image names or image files to compare, [left, right]",
+                ));
+            }
+            let mut reply = show_images(py, a, scene, saved, &png)?;
+            reply.text = format!(
+                "Comparison of {} (left) and {} (right), with their difference amplified.\n{}",
+                a.targets[0], a.targets[1], reply.text
+            );
+            reply.data = Some(serde_json::json!({
+                "compare": {"left": a.targets[0], "right": a.targets[1]}
+            }));
+            return Ok(reply);
+        }
         return show_images(py, a, scene, saved, &png);
     }
     let shot = std::path::PathBuf::from(format!("{stem_s}.jpg"));
+
+    if let Some(c) = crop {
+        // Blender's border runs bottom to top.
+        saved.set(&render, "use_border", true)?;
+        saved.set(&render, "use_crop_to_border", true)?;
+        saved.set(&render, "border_min_x", c[0])?;
+        saved.set(&render, "border_max_x", c[2])?;
+        saved.set(&render, "border_min_y", 1.0 - c[3])?;
+        saved.set(&render, "border_max_y", 1.0 - c[1])?;
+    } else if a.labels {
+        // Positions are measured on the whole frame.
+        saved.try_set(&render, "use_border", false);
+    }
+    let crop_box = crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
 
     let mut blobs = Vec::new();
     let mut capture = |label: &str| -> Result<(), crate::error::OpErr> {
@@ -370,20 +781,49 @@ fn shoot<'py>(
         Ok(())
     };
 
-    let set_square = |saved: &mut Saved<'py>| -> PyResult<()> {
-        saved.set(&render, "resolution_x", size)?;
-        saved.set(&render, "resolution_y", size)
+    // Fits the longer side to size, then zooms so the crop gets that many
+    // pixels instead of the whole frame.
+    let fit = |saved: &mut Saved<'py>, w: f64, h: f64| -> PyResult<()> {
+        let k = size as f64 / w.max(h).max(1.0);
+        let (mut w, mut h) = (w * k, h * k);
+        if let Some(c) = crop {
+            let zoom = (size as f64 / (w * (c[2] - c[0])).max(h * (c[3] - c[1])))
+                .min(MAX_ZOOM_SIDE / w.max(h));
+            w *= zoom;
+            h *= zoom;
+        }
+        saved.set(&render, "resolution_x", (w.round() as i64).max(16))?;
+        saved.set(&render, "resolution_y", (h.round() as i64).max(16))
     };
+    let set_square = |saved: &mut Saved<'py>| fit(saved, 1.0, 1.0);
     let set_scene_aspect = |saved: &mut Saved<'py>| -> PyResult<()> {
         let (w, h) = (render.f("resolution_x")?, render.f("resolution_y")?);
-        let k = size as f64 / w.max(h).max(1.0);
-        saved.set(&render, "resolution_x", ((w * k).round() as i64).max(16))?;
-        saved.set(&render, "resolution_y", ((h * k).round() as i64).max(16))
+        fit(saved, w, h)
     };
+    // The scene camera keeps its own clipping unless clip overrides it.
+    let clip_scene_camera = |saved: &mut Saved<'py>| -> PyResult<()> {
+        if let (Some(c), Some(cam)) = (clip, scene.opt("camera")?) {
+            let data = cam.g("data")?;
+            if data.hasattr("clip_start")? {
+                saved.set(&data, "clip_start", c[0])?;
+                saved.set(&data, "clip_end", c[1])?;
+            }
+        }
+        Ok(())
+    };
+    let clip_temp = |cam: &TempCamera<'py>| -> PyResult<()> {
+        if let Some(c) = clip {
+            cam.data.setattr("clip_start", c[0])?;
+            cam.data.setattr("clip_end", c[1])?;
+        }
+        Ok(())
+    };
+    let mut labels: Vec<serde_json::Value> = Vec::new();
+    let mut label_targets: Vec<Obj<'py>> = Vec::new();
 
     let mut summary;
     match a.view {
-        LookView::Image => unreachable!("handled above"),
+        LookView::Image | LookView::Compare => unreachable!("handled above"),
         LookView::Viewport => {
             set_scene_aspect(saved)?;
             capture("viewport")?;
@@ -396,6 +836,28 @@ fn shoot<'py>(
                 ));
             }
             set_scene_aspect(saved)?;
+            clip_scene_camera(saved)?;
+            if a.labels || a.shading == Shading::Wireframe {
+                label_targets = pick_targets(py, &a.targets)?;
+            }
+            if a.shading == Shading::Wireframe
+                && let Some(b) = bounds(py, &label_targets)?
+            {
+                let s = b.size();
+                let skipped = add_wires(scene, s[0].max(s[1]).max(s[2]), wires)?;
+                if skipped > 0 {
+                    note.push_str(&format!(" {skipped} very dense mesh(es) are shown solid."));
+                }
+            }
+            if a.labels {
+                Projector::new(py, &render, crop_box)?.project(
+                    py,
+                    scene,
+                    &label_targets,
+                    "camera",
+                    &mut labels,
+                )?;
+            }
             capture("camera")?;
             summary = format!("Scene camera at frame {}.", scene.i("frame_current")?);
         }
@@ -428,7 +890,7 @@ fn shoot<'py>(
             if a.shading == Shading::Wireframe {
                 let skipped = add_wires(scene, s[0].max(s[1]).max(s[2]), wires)?;
                 if skipped > 0 {
-                    note = format!(" {skipped} very dense mesh(es) are shown solid.");
+                    note.push_str(&format!(" {skipped} very dense mesh(es) are shown solid."));
                 }
             }
             let subject = format!(
@@ -453,6 +915,11 @@ fn shoot<'py>(
                 let cam = TempCamera::new(py, scene)?;
                 saved.set(scene, "camera", &cam.object)?;
                 set_square(saved)?;
+                let projector = if a.labels {
+                    Some(Projector::new(py, &render, crop_box)?)
+                } else {
+                    None
+                };
                 let cam = camera.insert(cam);
                 for name in &names {
                     let Some(dir) = angle_dir(&name.to_lowercase()) else {
@@ -461,6 +928,10 @@ fn shoot<'py>(
                         )));
                     };
                     cam.aim(&b, dir)?;
+                    clip_temp(cam)?;
+                    if let Some(p) = &projector {
+                        p.project(py, scene, &targets, name, &mut labels)?;
+                    }
                     capture(name)?;
                     if runtime::cancelled() {
                         break;
@@ -477,12 +948,18 @@ fn shoot<'py>(
                 let own_camera = !scene.g("camera")?.is_none();
                 if own_camera {
                     set_scene_aspect(saved)?;
+                    clip_scene_camera(saved)?;
                 } else {
                     let cam = TempCamera::new(py, scene)?;
                     saved.set(scene, "camera", &cam.object)?;
                     set_square(saved)?;
                     *camera = Some(cam);
                 }
+                let projector = if a.labels {
+                    Some(Projector::new(py, &render, crop_box)?)
+                } else {
+                    None
+                };
                 for f in &frames {
                     scene.call_method1("frame_set", (*f,))?;
                     if let Some(cam) = camera.as_ref() {
@@ -490,8 +967,13 @@ fn shoot<'py>(
                         if let Some(b) = bounds(py, &targets)? {
                             cam.aim(&b, angle_dir("iso").unwrap())?;
                         }
+                        clip_temp(cam)?;
                     }
-                    capture(&format!("f{f}"))?;
+                    let label = format!("f{f}");
+                    if let Some(p) = &projector {
+                        p.project(py, scene, &targets, &label, &mut labels)?;
+                    }
+                    capture(&label)?;
                     if runtime::cancelled() {
                         break;
                     }
@@ -510,12 +992,49 @@ fn shoot<'py>(
                     }
                 );
             }
+            label_targets = targets;
         }
+    }
+    if let Some(c) = crop {
+        let full = [render.i("resolution_x")?, render.i("resolution_y")?];
+        let w = ((c[2] - c[0]) * full[0] as f64).round() as i64;
+        let h = ((c[3] - c[1]) * full[1] as f64).round() as i64;
+        note.push_str(&format!(
+            " Cropped to [{}, {}, {}, {}] of a {}x{} frame ({w}x{h} pixels).",
+            num(c[0]),
+            num(c[1]),
+            num(c[2]),
+            num(c[3]),
+            full[0],
+            full[1]
+        ));
+        data.insert("crop".into(), serde_json::json!(c));
+        data.insert("full_size".into(), serde_json::json!(full));
+        data.insert("crop_size".into(), serde_json::json!([w, h]));
+    }
+    if let Some(c) = clip {
+        note.push_str(&format!(" Clipped to {} - {} m.", num(c[0]), num(c[1])));
+        data.insert("clip".into(), serde_json::json!(c));
+    }
+    if a.labels {
+        let shown = labels.iter().filter(|l| l["in_view"] == true).count();
+        note.push_str(&format!(" {shown} label(s) in view."));
+        if label_targets.len() > MAX_LABELS {
+            note.push_str(&format!(
+                " Only the first {MAX_LABELS} of {} objects are labelled.",
+                label_targets.len()
+            ));
+        }
+        data.insert("labels".into(), labels.into());
     }
     summary.push_str(&note);
     Ok(Reply {
         text: summary,
-        data: None,
+        data: if data.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(data))
+        },
         blobs,
     })
 }

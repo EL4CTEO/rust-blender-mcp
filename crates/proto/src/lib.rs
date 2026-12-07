@@ -268,4 +268,29 @@ mod tests {
         let buf = encode(&req).unwrap();
         let _: ClientMsg = read_frame(&mut &buf[..]).unwrap();
     }
+
+    #[test]
+    fn look_args_stay_compatible() {
+        let old: LookArgs = serde_json::from_str(r#"{"shading": "xray"}"#).unwrap();
+        assert_eq!(old.shading, Shading::Xray);
+        assert!(!old.labels && old.crop.is_none() && old.clip.is_none());
+        let new: LookArgs = serde_json::from_str(
+            r#"{"view": "compare", "shading": "face_orientation", "labels": true,
+                "crop": [0.25, 0.25, 0.75, 0.75], "clip": [0.1, 50]}"#,
+        )
+        .unwrap();
+        assert_eq!(new.view, LookView::Compare);
+        assert_eq!(new.shading, Shading::FaceOrientation);
+        assert_eq!(new.crop, Some([0.25, 0.25, 0.75, 0.75]));
+        assert_eq!(new.clip, Some([0.1, 50.0]));
+        for (s, v) in [
+            ("material_id", Shading::MaterialId),
+            ("uv_checker", Shading::UvChecker),
+            ("clay", Shading::Clay),
+            ("wireframe", Shading::Wireframe),
+        ] {
+            let a: LookArgs = serde_json::from_value(serde_json::json!({"shading": s})).unwrap();
+            assert_eq!(a.shading, v);
+        }
+    }
 }

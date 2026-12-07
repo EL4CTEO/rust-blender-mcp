@@ -646,3 +646,290 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_diagnostics_labels_crop_and_image_compare() {
+    use base64::Engine;
+
+    /// Calls look and decodes the one picture it returns.
+    fn look(mcp: &mut Mcp, args: Value) -> (Value, String, image::RgbImage) {
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name": "look", "arguments": args, "_meta": {}}),
+        );
+        let result = &reply["result"];
+        let content = result["content"].as_array().cloned().unwrap_or_default();
+        let text = content
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !result["isError"].as_bool().unwrap_or(false),
+            "look {args} failed: {text}"
+        );
+        let images: Vec<&Value> = content.iter().filter(|c| c["type"] == "image").collect();
+        assert_eq!(images.len(), 1, "look {args}: {text}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(images[0]["data"].as_str().unwrap())
+            .unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        (result["structuredContent"].clone(), text, img)
+    }
+    fn bright(img: &image::RgbImage) -> usize {
+        img.pixels()
+            .filter(|p| p.0.iter().map(|c| u32::from(*c)).sum::<u32>() > 330)
+            .count()
+    }
+    fn centre(img: &image::RgbImage) -> [u8; 3] {
+        img.get_pixel(img.width() / 2, img.height() / 2).0
+    }
+
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // Everything look must leave as it found it.
+    let state = json!({"read_only": true, "code": "\
+cube = D.objects['Cube']\n\
+mat = cube.material_slots[0].material\n\
+sh = C.scene.display.shading\n\
+cam = C.scene.camera.data\n\
+r = C.scene.render\n\
+(mat.name, tuple(round(c, 4) for c in mat.diffuse_color), len(mat.node_tree.nodes), \
+[vl.material_override for vl in C.scene.view_layers], r.engine, r.resolution_x, r.resolution_y, \
+r.use_border, r.image_settings.file_format, C.scene.view_settings.view_transform, \
+sh.light, sh.color_type, sh.studio_light, len(D.materials), len(D.images), len(D.objects), \
+len(D.cameras), round(cam.clip_start, 4), round(cam.clip_end, 4), len(cube.modifiers), \
+C.scene.eevee.taa_render_samples)"});
+    let before = mcp.ok("exec", state.clone()).text;
+    assert!(before.contains("'Material'"), "{before}");
+
+    // Diagnostic shadings, through the scene camera (the cube fills the centre).
+    let mut solid_pixels = 0;
+    for shading in [
+        "material_id",
+        "clay",
+        "face_orientation",
+        "uv_checker",
+        "wireframe",
+    ] {
+        let (data, text, img) = look(
+            &mut mcp,
+            json!({"view": "camera", "shading": shading, "size": 256}),
+        );
+        assert!(
+            img.width() == 256 || img.height() == 256,
+            "{shading}: {text}"
+        );
+        assert_eq!(data["shading"], shading, "{shading}: {text}");
+        let c = centre(&img);
+        match shading {
+            "material_id" => {
+                let legend = data["materials"].as_array().unwrap();
+                let entry = legend
+                    .iter()
+                    .find(|l| l["material"] == "Material")
+                    .unwrap_or_else(|| panic!("{data}"));
+                let hex = entry["color"].as_str().unwrap();
+                let want: Vec<u8> = (0..3)
+                    .map(|i| u8::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).unwrap())
+                    .collect();
+                assert!(
+                    (0..3).all(|i| c[i].abs_diff(want[i]) <= 12),
+                    "flat material colour {c:?} vs legend {hex}: {text}"
+                );
+                assert!(text.contains("Material #"), "{text}");
+            }
+            "face_orientation" => {
+                assert!(
+                    c[2] > 120 && c[2] > c[0] + 60 && c[2] > c[1] + 40,
+                    "front faces are blue, got {c:?}"
+                );
+            }
+            "clay" => {
+                let spread = c.iter().max().unwrap() - c.iter().min().unwrap();
+                assert!(spread < 60 && c[0] > 40, "clay is neutral, got {c:?}");
+                solid_pixels = bright(&img);
+            }
+            "wireframe" => {
+                let wires = bright(&img);
+                assert!(
+                    wires * 3 < solid_pixels,
+                    "only the edges are drawn: {wires} vs {solid_pixels} bright pixels"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        mcp.ok("exec", state.clone()).text,
+        before,
+        "look changed the scene"
+    );
+
+    // A flipped face shows red.
+    mcp.ok(
+        "mesh_set",
+        json!({"object": "E2E_Flipped", "verts": [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]],
+               "faces": [[0, 3, 2, 1]]}),
+    );
+    let (_, text, img) = look(
+        &mut mcp,
+        json!({"view": "angles", "angles": ["top"], "targets": ["E2E_Flipped"],
+               "isolate": true, "shading": "face_orientation", "size": 128}),
+    );
+    let c = centre(&img);
+    assert!(
+        c[0] > 120 && c[0] > c[2] + 60,
+        "back faces are red, got {c:?}: {text}"
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["E2E_Flipped"]}),
+    );
+    let before = mcp.ok("exec", state.clone()).text;
+
+    // Labels and crop: the cube's centre sits in the middle of the camera
+    // frame, so in the middle of the centre crop.
+    let (data, text, img) = look(
+        &mut mcp,
+        json!({"view": "camera", "labels": true, "crop": [0.25, 0.25, 0.75, 0.75], "size": 256}),
+    );
+    assert_eq!(data["crop"], json!([0.25, 0.25, 0.75, 0.75]), "{text}");
+    let full = data["full_size"].as_array().unwrap();
+    let (fw, fh) = (full[0].as_f64().unwrap(), full[1].as_f64().unwrap());
+    assert!(
+        fw.max(fh) >= 510.0,
+        "the crop is rendered zoomed in: {data}"
+    );
+    let crop_size = data["crop_size"].as_array().unwrap();
+    assert_eq!(
+        crop_size[0]
+            .as_u64()
+            .unwrap()
+            .max(crop_size[1].as_u64().unwrap()),
+        256,
+        "{data}"
+    );
+    assert_eq!(
+        (img.width(), img.height()),
+        (
+            crop_size[0].as_u64().unwrap() as u32,
+            crop_size[1].as_u64().unwrap() as u32
+        ),
+        "{text}"
+    );
+    let labels = data["labels"].as_array().unwrap();
+    let cube = labels
+        .iter()
+        .find(|l| l["object"] == "Cube")
+        .unwrap_or_else(|| panic!("{data}"));
+    assert_eq!(cube["view"], "camera");
+    assert_eq!(cube["in_view"], true, "{cube}");
+    let (u, v) = (cube["u"].as_f64().unwrap(), cube["v"].as_f64().unwrap());
+    assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05, "{cube}");
+    let (x, y) = (cube["x"].as_f64().unwrap(), cube["y"].as_f64().unwrap());
+    assert!(
+        (x - img.width() as f64 / 2.0).abs() < 15.0 && (y - img.height() as f64 / 2.0).abs() < 15.0,
+        "{cube} in a {}x{} crop",
+        img.width(),
+        img.height()
+    );
+    // The marker is drawn on the picture.
+    let p = img.get_pixel(x.round() as u32, y.round() as u32).0;
+    assert!(
+        p[0] > 180 && p[1] > 140 && p[2] < 110,
+        "label marker, got {p:?}"
+    );
+    assert!(text.contains("label(s) in view"), "{text}");
+
+    // One set of labels per angle.
+    let (data, _, _) = look(
+        &mut mcp,
+        json!({"angles": ["front", "top"], "labels": true, "targets": ["Cube"], "size": 128}),
+    );
+    let views: Vec<&str> = data["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["view"].as_str())
+        .collect();
+    assert_eq!(views, ["front", "top"], "{data}");
+
+    // A clip that ends before the cube leaves only the background.
+    let (data, text, img) = look(
+        &mut mcp,
+        json!({"view": "camera", "clip": [0.1, 1.0], "shading": "face_orientation", "size": 128}),
+    );
+    assert_eq!(data["clip"], json!([0.1, 1.0]), "{text}");
+    let c = centre(&img);
+    assert!(c[2] < c[0] + 40, "the cube is clipped away, got {c:?}");
+    let bad = mcp.call(
+        "look",
+        json!({"view": "camera", "crop": [0.5, 0.5, 0.4, 0.9]}),
+    );
+    assert!(bad.error && bad.text.contains("crop"), "{}", bad.text);
+    let bad = mcp.call("look", json!({"view": "camera", "clip": [2, 1]}));
+    assert!(bad.error && bad.text.contains("clip"), "{}", bad.text);
+    assert_eq!(
+        mcp.ok("exec", state.clone()).text,
+        before,
+        "look changed the scene"
+    );
+
+    // Two renders that differ a little, compared.
+    let dir = std::env::temp_dir();
+    let first = dir.join(format!("bmcp_e2e_cmp_a_{}.png", std::process::id()));
+    let second = dir.join(format!("bmcp_e2e_cmp_b_{}.png", std::process::id()));
+    let render = |mcp: &mut Mcp, path: &std::path::Path| {
+        mcp.ok(
+            "render",
+            json!({"engine": "BLENDER_WORKBENCH", "resolution": [96, 64], "output": path,
+                   "preview_size": 64}),
+        );
+        assert!(path.is_file(), "render wrote {}", path.display());
+    };
+    render(&mut mcp, &first);
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [0.3, 0, 0]}),
+    );
+    render(&mut mcp, &second);
+
+    let images = json!({"code": "sorted(i.name for i in D.images)", "read_only": true});
+    let images_before = mcp.ok("exec", images.clone());
+    let (data, text, img) = look(
+        &mut mcp,
+        json!({"view": "compare", "targets": [first, second]}),
+    );
+    let cmp = &data["compare"];
+    for key in ["mae", "rmse", "max_diff", "changed_pixel_pct"] {
+        assert!(cmp[key].as_f64().unwrap() > 0.0, "{key}: {data}");
+    }
+    assert!(cmp["rmse"].as_f64().unwrap() >= cmp["mae"].as_f64().unwrap());
+    assert_eq!(cmp["size"], json!([96, 64]));
+    assert_eq!(cmp["resized"], false);
+    assert!(img.width() > img.height() * 3, "three panels side by side");
+    assert!(text.contains("MAE") && text.contains("RMSE"), "{text}");
+
+    let (data, text, _) = look(
+        &mut mcp,
+        json!({"view": "compare", "targets": [first, first]}),
+    );
+    let cmp = &data["compare"];
+    assert_eq!(cmp["mae"], json!(0.0), "{text}");
+    assert_eq!(cmp["rmse"], json!(0.0), "{text}");
+    assert_eq!(cmp["changed_pixels"], json!(0), "{text}");
+    let one = mcp.call("look", json!({"view": "compare", "targets": [first]}));
+    assert!(one.error && one.text.contains("two"), "{}", one.text);
+    assert_eq!(
+        mcp.ok("exec", images.clone()).text,
+        images_before.text,
+        "compare leaves no image behind"
+    );
+
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    mcp.ok("session", json!({"action": "close"}));
+}

@@ -190,11 +190,15 @@ pub enum LookView {
     /// Image datablocks or image files named in targets (textures, bakes,
     /// HDRIs), on one sheet.
     Image,
+    /// Two images named in targets (datablocks or files), side by side with
+    /// an amplified difference heatmap, plus MAE, RMSE, max_diff and the
+    /// share of changed pixels in the structured result.
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Shading {
     /// Flat studio lighting: best for judging shape.
     #[default]
@@ -207,6 +211,16 @@ pub enum Shading {
     Wireframe,
     /// Solid with see-through surfaces.
     Xray,
+    /// Neutral clay matcap without textures: judges form and silhouette.
+    Clay,
+    /// Front faces blue, back faces red: finds flipped normals.
+    FaceOrientation,
+    /// One flat, distinct colour per material: shows material assignments.
+    /// The legend is in the structured result.
+    MaterialId,
+    /// A UV grid texture on everything: shows stretched, flipped or missing
+    /// UVs.
+    UvChecker,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -232,6 +246,18 @@ pub struct LookArgs {
     /// Pixels per view on its longer side (default 512, max 1536).
     #[serde(default)]
     pub size: Option<u32>,
+    /// Draw each target's name at its centre and return the 2D positions in
+    /// the structured result (camera, angles and frames views).
+    #[serde(default)]
+    pub labels: bool,
+    /// Zoom into [min_x, min_y, max_x, max_y] of the frame (0..1, x from the
+    /// left, y from the top) at full detail, without moving the camera.
+    #[serde(default)]
+    pub crop: Option<[f64; 4]>,
+    /// Temporary camera [clip_start, clip_end] in metres, to see past walls
+    /// or cut away the foreground. Mostly for view=camera and frames.
+    #[serde(default)]
+    pub clip: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

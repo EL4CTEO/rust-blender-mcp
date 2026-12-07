@@ -18,7 +18,7 @@
 
 - **26 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python.
 - **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
-- **It can see**: one image with labelled angles, the camera, the viewport, wireframe, or a texture.
+- **It can see**: one image with labelled angles, the camera, the viewport, wireframe, clay, face orientation, material or UV diagnostics, a zoomed crop, a texture, or a difference between two images.
 - **Safe by default**: Python runs under a guarded policy, or not at all with `--exec off`.
 - Windows, Linux and macOS. Blender 4.2 or newer.
 
