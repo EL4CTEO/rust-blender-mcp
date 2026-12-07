@@ -117,7 +117,9 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    result.structured_content = reply.data;
+    result
 }
 
 impl BlenderServer {
@@ -369,7 +371,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "The .blend file: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone), new. Opening or starting a new file refuses to drop unsaved changes unless told to."
+        description = "The .blend file: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone; supports compress, no_thumbnail, verify), new, deps (list images/libraries and missing files), relink (find missing assets under roots), and purge (count or remove orphan datablocks). Opening or starting a new file refuses to drop unsaved changes unless told to."
     )]
     async fn file(
         &self,

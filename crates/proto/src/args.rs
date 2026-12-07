@@ -87,7 +87,11 @@ impl Op {
             | Op::Stage(_) => true,
             Op::Exec(a) => !a.read_only,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
-            Op::File(a) => !matches!(a.action, FileAction::Info),
+            Op::File(a) => match a.action {
+                FileAction::Info | FileAction::Deps => false,
+                FileAction::Relink | FileAction::Purge => !a.dry_run,
+                _ => true,
+            },
             Op::Render(_)
             | Op::MeshSet(_)
             | Op::Export(_)
@@ -497,6 +501,12 @@ pub enum FileAction {
     SaveCopy,
     /// Start from the default scene.
     New,
+    /// List external/packed images and linked .blend libraries, flagging missing files.
+    Deps,
+    /// Search `roots` to relink missing images and libraries (use dry_run=true to plan).
+    Relink,
+    /// Report or remove unused (orphan) datablocks (use dry_run=true to count only).
+    Purge,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -510,6 +520,26 @@ pub struct FileArgs {
     /// For open and new: proceed even if the current file has unsaved changes.
     #[serde(default)]
     pub discard_changes: bool,
+    /// For save, save_as and save_copy: write a compressed .blend file.
+    #[serde(default)]
+    pub compress: Option<bool>,
+    /// For save, save_as and save_copy: temporarily skip embedded thumbnail
+    /// generation (avoids stalls on large scenes or software GL).
+    #[serde(default)]
+    pub no_thumbnail: bool,
+    /// For save, save_as and save_copy: validate the written .blend header
+    /// and include exact byte size and SHA-256 in the reply.
+    #[serde(default)]
+    pub verify: bool,
+    /// For relink: directories to search recursively for missing assets.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// For relink and purge: report planned changes without modifying the scene.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// For relink: pack newly resolved images into the .blend file.
+    #[serde(default)]
+    pub pack: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

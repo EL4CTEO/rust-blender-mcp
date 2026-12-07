@@ -2,13 +2,15 @@
 
 use super::util::select_only;
 use crate::error::{OpErr, OpResult, describe, invalid};
-use crate::px::{Obj, Px, bpy, json_to_py};
+use crate::px::{Obj, Px, Saved, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
 use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 struct Exporter {
     op: &'static str,
@@ -320,6 +322,349 @@ fn require_blend(path: &Option<String>) -> Result<&str, OpErr> {
     Ok(p)
 }
 
+fn verify_blend(py: Python<'_>, path: &str) -> Result<(String, u64, String), OpErr> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| invalid(format!("cannot verify {path}: {e}")))?;
+    let size = meta.len();
+    if size < 12 {
+        return Err(invalid(format!(
+            "saved file {path} is too small ({size} bytes) to be a valid .blend"
+        )));
+    }
+    let mut head = [0u8; 12];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| invalid(format!("cannot read header of {path}: {e}")))?;
+    let format = if head.starts_with(b"BLENDER") {
+        let ver = String::from_utf8_lossy(&head[7..12]).trim().to_string();
+        format!("BLENDER ({ver})")
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        "gzip-compressed .blend".to_string()
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        "zstd-compressed .blend".to_string()
+    } else {
+        return Err(invalid(format!(
+            "saved file {path} does not have a valid .blend header"
+        )));
+    };
+    let locals = PyDict::new(py);
+    locals.set_item("p", path)?;
+    let sha: String = py
+        .eval(
+            c"(lambda h, f: ([h.update(c) for c in iter(lambda: f.read(1048576), b'')], f.close(), h.hexdigest())[2])(__import__('hashlib').sha256(), open(p, 'rb'))",
+            Some(&locals),
+            None,
+        )?
+        .extract()?;
+    Ok((format, size, sha))
+}
+
+fn collect_files(roots: &[String]) -> Result<HashMap<String, Vec<PathBuf>>, OpErr> {
+    let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    for r in roots {
+        let p = PathBuf::from(r);
+        if !p.exists() {
+            return Err(invalid(format!("relink root does not exist: {r}")));
+        }
+        stack.push(p);
+    }
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            visited += 1;
+            if visited > 200_000 {
+                break;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                index.entry(name.to_lowercase()).or_default().push(path);
+            }
+        }
+    }
+    Ok(index)
+}
+
+fn abspath(py: Python<'_>, raw: &str, lib: Option<&Obj<'_>>) -> PyResult<String> {
+    let f = bpy(py)?.path("path.abspath")?;
+    let res = match lib {
+        Some(l) if !l.is_none() => f.call((raw,), Some(&kwargs!(py, "library" => l)))?,
+        _ => f.call1((raw,))?,
+    };
+    res.extract()
+}
+
+fn file_deps(py: Python<'_>) -> OpResult {
+    let data = bpy(py)?.g("data")?;
+    let mut missing = Vec::new();
+    let mut packed = Vec::new();
+    let mut ok = Vec::new();
+    for img in data.g("images")?.each()? {
+        let name = img.string("name")?;
+        let source = img.string("source").unwrap_or_default();
+        if matches!(source.as_str(), "GENERATED" | "VIEWER") {
+            continue;
+        }
+        let is_packed = !img.g("packed_file")?.is_none();
+        let raw = img.string("filepath").unwrap_or_default();
+        if raw.is_empty() && is_packed {
+            packed.push(format!("image {name} (packed)"));
+            continue;
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        let lib = img.g("library").ok();
+        let abs = abspath(py, &raw, lib.as_ref()).unwrap_or_else(|_| raw.clone());
+        if is_packed {
+            packed.push(format!("image {name}: {raw} (packed)"));
+        } else if Path::new(&abs).is_file() {
+            ok.push(format!("image {name}: {abs}"));
+        } else {
+            missing.push(format!("image {name}: {raw} (resolved: {abs})"));
+        }
+    }
+    for lib in data.g("libraries")?.each()? {
+        let name = lib.string("name")?;
+        let raw = lib.string("filepath").unwrap_or_default();
+        let parent = lib.g("library").ok();
+        let abs = abspath(py, &raw, parent.as_ref()).unwrap_or_else(|_| raw.clone());
+        if Path::new(&abs).is_file() {
+            ok.push(format!("library {name}: {abs}"));
+        } else {
+            missing.push(format!("library {name}: {raw} (resolved: {abs})"));
+        }
+    }
+    let mut out = format!(
+        "Dependencies: {} missing, {} packed, {} ok external.\n",
+        missing.len(),
+        packed.len(),
+        ok.len()
+    );
+    if !missing.is_empty() {
+        out.push_str("MISSING:\n");
+        for line in missing.iter().take(100) {
+            out.push_str(&format!("  ! {line}\n"));
+        }
+    }
+    if !packed.is_empty() {
+        out.push_str("PACKED:\n");
+        for line in packed.iter().take(50) {
+            out.push_str(&format!("  * {line}\n"));
+        }
+    }
+    if !ok.is_empty() {
+        out.push_str("OK:\n");
+        for line in ok.iter().take(50) {
+            out.push_str(&format!("  + {line}\n"));
+        }
+    }
+    Ok(Reply::text(out))
+}
+
+fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
+    if a.roots.is_empty() {
+        return Err(invalid("relink needs at least one directory in roots"));
+    }
+    let index = collect_files(&a.roots)?;
+    let data = bpy(py)?.g("data")?;
+    let mut resolved = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut unresolved = Vec::new();
+
+    for img in data.g("images")?.each()? {
+        let source = img.string("source").unwrap_or_default();
+        if matches!(source.as_str(), "GENERATED" | "VIEWER") || !img.g("packed_file")?.is_none() {
+            continue;
+        }
+        let raw = img.string("filepath").unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let lib = img.g("library").ok();
+        let abs = abspath(py, &raw, lib.as_ref()).unwrap_or_else(|_| raw.clone());
+        if Path::new(&abs).is_file() {
+            continue;
+        }
+        let name = img.string("name")?;
+        let base = Path::new(&raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        match index.get(&base).map(|v| v.as_slice()) {
+            Some([one]) => {
+                let target = one.to_string_lossy().to_string();
+                if !a.dry_run {
+                    img.setattr("filepath", &target)?;
+                    let _ = img.call_method0("reload");
+                    if a.pack {
+                        let _ = img.call_method0("pack");
+                    }
+                }
+                resolved.push(format!("image {name}: {raw} -> {target}"));
+            }
+            Some(many) if many.len() > 1 => {
+                ambiguous.push(format!("image {name}: {raw} ({} matches)", many.len()));
+            }
+            _ => unresolved.push(format!("image {name}: {raw}")),
+        }
+    }
+    for lib in data.g("libraries")?.each()? {
+        let raw = lib.string("filepath").unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let parent = lib.g("library").ok();
+        let abs = abspath(py, &raw, parent.as_ref()).unwrap_or_else(|_| raw.clone());
+        if Path::new(&abs).is_file() {
+            continue;
+        }
+        let name = lib.string("name")?;
+        let base = Path::new(&raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        match index.get(&base).map(|v| v.as_slice()) {
+            Some([one]) => {
+                let target = one.to_string_lossy().to_string();
+                if !a.dry_run {
+                    lib.setattr("filepath", &target)?;
+                    let _ = lib.call_method0("reload");
+                }
+                resolved.push(format!("library {name}: {raw} -> {target}"));
+            }
+            Some(many) if many.len() > 1 => {
+                ambiguous.push(format!("library {name}: {raw} ({} matches)", many.len()));
+            }
+            _ => unresolved.push(format!("library {name}: {raw}")),
+        }
+    }
+    let verb = if a.dry_run {
+        "Would relink"
+    } else {
+        "Relinked"
+    };
+    let mut out = format!(
+        "{verb} {} asset(s); {} ambiguous, {} unresolved.\n",
+        resolved.len(),
+        ambiguous.len(),
+        unresolved.len()
+    );
+    for l in &resolved {
+        out.push_str(&format!("  + {l}\n"));
+    }
+    for l in &ambiguous {
+        out.push_str(&format!("  ? {l}\n"));
+    }
+    for l in &unresolved {
+        out.push_str(&format!("  ! {l}\n"));
+    }
+    Ok(Reply::text(out))
+}
+
+fn orphan_counts(py: Python<'_>) -> PyResult<Vec<(&'static str, usize)>> {
+    let data = bpy(py)?.g("data")?;
+    let mut counts = Vec::new();
+    for kind in [
+        "meshes",
+        "materials",
+        "images",
+        "node_groups",
+        "actions",
+        "textures",
+        "curves",
+        "lights",
+        "cameras",
+        "collections",
+    ] {
+        if let Ok(coll) = data.g(kind) {
+            let n = coll
+                .each()?
+                .iter()
+                .filter(|item| item.i("users").unwrap_or(1) == 0)
+                .count();
+            if n > 0 {
+                counts.push((kind, n));
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn file_purge(py: Python<'_>, a: &FileArgs) -> OpResult {
+    let before = orphan_counts(py)?;
+    let total_before: usize = before.iter().map(|(_, n)| *n).sum();
+    if a.dry_run {
+        if total_before == 0 {
+            return Ok(Reply::text("No orphan datablocks found."));
+        }
+        let parts: Vec<String> = before.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        return Ok(Reply::text(format!(
+            "Dry run: {total_before} orphan datablock(s) would be purged ({}).",
+            parts.join(", ")
+        )));
+    }
+    let removed: i64 = bpy(py)?
+        .path("data.orphans_purge")?
+        .call((), Some(&kwargs!(py, "do_recursive" => true)))?
+        .extract()?;
+    let after = orphan_counts(py)?;
+    let total_after: usize = after.iter().map(|(_, n)| *n).sum();
+    Ok(Reply::text(format!(
+        "Purged {removed} orphan datablock(s) ({total_before} -> {total_after} remaining)."
+    )))
+}
+
+fn run_save(
+    py: Python<'_>,
+    a: &FileArgs,
+    op_path: &str,
+    kw: &Bound<'_, PyDict>,
+    dest: &str,
+) -> OpResult {
+    let mut saved = Saved::default();
+    if a.no_thumbnail
+        && let Ok(fp) = bpy(py)?.path("context.preferences.filepaths")
+    {
+        saved.try_set(&fp, "file_preview_type", "NONE");
+    }
+    if let Some(compress) = a.compress {
+        kw.set_item("compress", compress)?;
+    }
+    let res = call_op(py, op_path, kw);
+    saved.restore();
+    res?;
+    let mut extra = String::new();
+    let mut data = None;
+    if a.verify {
+        let (fmt, size, sha) = verify_blend(py, dest)?;
+        extra = format!(
+            " Verified {fmt}, {} ({size} bytes), sha256={sha}.",
+            human_size(size)
+        );
+        data = Some(json!({
+            "path": dest,
+            "format": fmt,
+            "size_bytes": size,
+            "sha256": sha,
+        }));
+    }
+    Ok(Reply {
+        text: extra,
+        data,
+        blobs: Vec::new(),
+    })
+}
+
 pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
     let bpy = bpy(py)?;
     let data = bpy.g("data")?;
@@ -397,9 +742,11 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     "the file has never been saved; use save_as with a path",
                 ));
             }
-            call_op(py, "wm.save_mainfile", &PyDict::new(py))?;
+            let kw = PyDict::new(py);
+            let mut reply = run_save(py, a, "wm.save_mainfile", &kw, &current)?;
             crate::runtime::set_dirty(false);
-            Ok(Reply::text(format!("Saved {current}.")))
+            reply.text = format!("Saved {current}.{}", reply.text);
+            Ok(reply)
         }
         FileAction::SaveAs | FileAction::SaveCopy => {
             let path = require_blend(&a.path)?;
@@ -411,20 +758,24 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     .map_err(|e| invalid(format!("cannot create {}: {e}", dir.display())))?;
             }
             let copy = a.action == FileAction::SaveCopy;
-            call_op(
-                py,
-                "wm.save_as_mainfile",
-                &kwargs!(py, "filepath" => path, "copy" => copy),
-            )?;
+            let kw = kwargs!(py, "filepath" => path, "copy" => copy);
+            let mut reply = run_save(py, a, "wm.save_as_mainfile", &kw, path)?;
             if !copy {
                 crate::runtime::set_dirty(false);
             }
-            Ok(Reply::text(if copy {
-                format!("Saved a copy to {path}; the working file is unchanged.")
+            reply.text = if copy {
+                format!(
+                    "Saved a copy to {path}; the working file is unchanged.{}",
+                    reply.text
+                )
             } else {
-                format!("Saved as {path}.")
-            }))
+                format!("Saved as {path}.{}", reply.text)
+            };
+            Ok(reply)
         }
+        FileAction::Deps => file_deps(py),
+        FileAction::Relink => file_relink(py, a),
+        FileAction::Purge => file_purge(py, a),
     }
 }
 

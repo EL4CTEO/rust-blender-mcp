@@ -646,3 +646,71 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn file_checkpoint_deps_relink_and_purge() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_file_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blend = dir.join("checkpoint.blend");
+    let tex_dir = dir.join("textures");
+    std::fs::create_dir_all(&tex_dir).unwrap();
+    let tex = tex_dir.join("missing_albedo.png");
+    // Tiny valid 1x1 PNG
+    let png_bytes: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    std::fs::write(&tex, png_bytes).unwrap();
+
+    // Create a broken external image + an orphan material
+    mcp.ok(
+        "exec",
+        json!({"code": "img = D.images.new('BrokenTex', 1, 1); img.source = 'FILE'; img.filepath = '/nonexistent/missing_albedo.png'; D.materials.new('OrphanMat')"}),
+    );
+
+    let deps = mcp.ok("file", json!({"action": "deps"}));
+    assert!(
+        deps.text.contains("1 missing") && deps.text.contains("BrokenTex"),
+        "{}",
+        deps.text
+    );
+
+    let plan = mcp.ok(
+        "file",
+        json!({"action": "relink", "roots": [tex_dir], "dry_run": true}),
+    );
+    assert!(plan.text.contains("Would relink 1"), "{}", plan.text);
+
+    let relinked = mcp.ok(
+        "file",
+        json!({"action": "relink", "roots": [tex_dir], "pack": false}),
+    );
+    assert!(relinked.text.contains("Relinked 1"), "{}", relinked.text);
+
+    let deps_after = mcp.ok("file", json!({"action": "deps"}));
+    assert!(deps_after.text.contains("0 missing"), "{}", deps_after.text);
+
+    let purge_plan = mcp.ok("file", json!({"action": "purge", "dry_run": true}));
+    assert!(purge_plan.text.contains("materials"), "{}", purge_plan.text);
+    let purged = mcp.ok("file", json!({"action": "purge"}));
+    assert!(purged.text.contains("Purged"), "{}", purged.text);
+
+    let saved = mcp.ok(
+        "file",
+        json!({"action": "save_copy", "path": blend, "compress": true, "no_thumbnail": true, "verify": true}),
+    );
+    assert!(
+        saved.text.contains("Verified") && saved.text.contains("sha256="),
+        "{}",
+        saved.text
+    );
+    assert!(saved.data["size_bytes"].as_u64().unwrap_or(0) > 1000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
