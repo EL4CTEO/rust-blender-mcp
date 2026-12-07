@@ -9,7 +9,7 @@ use anyhow::Context;
 use bmcp_proto::{ExecPolicy, Op};
 use clap::{Args, Parser, Subcommand};
 use rmcp::ServiceExt;
-use sessions::{Config, Sessions};
+use sessions::{Config, Remote, Sessions};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,6 +45,18 @@ struct Opts {
     /// Only talk to the Blender process with this pid.
     #[arg(long, global = true)]
     pid: Option<u32>,
+    /// Talk to a Blender bridge over TCP (host:port) instead of local
+    /// instances, e.g. across the LAN or through an SSH tunnel. The bridge
+    /// listens when Blender runs with BMCP_TCP_LISTEN set.
+    #[arg(long, env = "BMCP_CONNECT", global = true, value_name = "HOST:PORT")]
+    connect: Option<String>,
+    /// Token of the remote bridge: the "token" field of its instance file.
+    #[arg(long, env = "BMCP_TOKEN", global = true, hide_env_values = true)]
+    token: Option<String>,
+    /// Make the Blender instances this server launches also listen on TCP at
+    /// this address (port 0 picks a free port).
+    #[arg(long, env = "BMCP_TCP_LISTEN", global = true, value_name = "HOST:PORT")]
+    tcp_listen: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -84,11 +96,20 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let remote = match (cli.opts.connect.clone(), cli.opts.token.clone()) {
+        (Some(addr), Some(token)) if !token.is_empty() => Some(Remote { addr, token }),
+        (Some(_), _) => anyhow::bail!(
+            "--connect needs --token (or BMCP_TOKEN): the token field of the remote bridge's instance file"
+        ),
+        (None, _) => None,
+    };
     let cfg = Config {
         policy: cli.opts.exec,
         read_only: cli.opts.read_only,
         blender: cli.opts.blender.clone(),
         pid: cli.opts.pid,
+        remote,
+        tcp_listen: cli.opts.tcp_listen.clone().filter(|a| !a.trim().is_empty()),
     };
     let sessions = Arc::new(Sessions::new(cfg));
     match cli.command.unwrap_or(Command::Serve) {
@@ -104,14 +125,21 @@ async fn main() -> anyhow::Result<()> {
         Command::Launch { file } => {
             let client = sessions.launch(false, file.as_deref()).await?;
             println!(
-                "Blender {} is running (pid {}).",
-                client.ack.blender_version, client.info.pid
+                "Blender {} is running (pid {}){}.",
+                client.ack.blender_version,
+                client.info.pid,
+                client
+                    .info
+                    .tcp
+                    .as_deref()
+                    .map(|a| format!(", also on tcp {a}"))
+                    .unwrap_or_default()
             );
         }
         Command::Instances => {
             for i in sessions::discover() {
                 println!(
-                    "pid {} | Blender {} | {} | pipe {}",
+                    "pid {} | Blender {} | {} | pipe {}{}",
                     i.pid,
                     i.blender_version,
                     if i.headless {
@@ -119,7 +147,11 @@ async fn main() -> anyhow::Result<()> {
                     } else {
                         "interactive"
                     },
-                    i.pipe
+                    i.pipe,
+                    i.tcp
+                        .as_deref()
+                        .map(|a| format!(" | tcp {a}"))
+                        .unwrap_or_default()
                 );
             }
         }

@@ -65,6 +65,18 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--read-only` | `BMCP_READ_ONLY` | Refuse anything that changes the scene or writes files |
 | `--blender <path>` | `BLENDER_PATH` | Blender executable to use |
 | `--pid <n>` | | Talk only to this Blender process |
+| `--connect <host:port>` | `BMCP_CONNECT` | Talk to a remote bridge over TCP instead of local instances |
+| `--token <token>` | `BMCP_TOKEN` | Token of that remote bridge (the `token` field of its instance file) |
+| `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
+
+### Remote Blender
+
+The bridge only listens on a local socket unless Blender starts with `BMCP_TCP_LISTEN` set, e.g. `BMCP_TCP_LISTEN=127.0.0.1:19876 blender`. It then also accepts TCP connections with the same framing and token handshake, and writes the bound address (`tcp`) next to the `token` in its instance file (`rust-blender-mcp instances` shows it). Keep it on a loopback address and reach it through an SSH tunnel: the token is the only protection and travels unencrypted.
+
+```sh
+ssh -N -L 19876:127.0.0.1:19876 render-box &
+rust-blender-mcp --connect 127.0.0.1:19876 --token <token from the instance file>
+```
 
 ## Build
 

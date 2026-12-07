@@ -1,21 +1,56 @@
-//! Local-socket listener. Reader threads never touch Python: they only push
-//! jobs on a queue that the main thread drains.
+//! Local-socket listener, plus an optional TCP listener (BMCP_TCP_LISTEN)
+//! speaking the same framing and token handshake. Reader threads never touch
+//! Python: they only push jobs on a queue that the main thread drains.
 
 use bmcp_proto::{
-    BridgeMsg, ClientMsg, ExecPolicy, Hello, HelloAck, Op, PROTO_VERSION, read_frame, socket_name,
-    write_frame,
+    BridgeMsg, ClientMsg, ExecPolicy, Hello, HelloAck, Op, PROTO_VERSION, TCP_LISTEN_ENV,
+    read_frame, socket_name, write_frame,
 };
 use crossbeam_channel::{Receiver, Sender};
 use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A client connection over either transport.
+pub enum Wire {
+    Local(Stream),
+    Tcp(TcpStream),
+}
+
+impl Read for &Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match *self {
+            Wire::Local(s) => (&*s).read(buf),
+            Wire::Tcp(s) => (&*s).read(buf),
+        }
+    }
+}
+
+impl Write for &Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match *self {
+            Wire::Local(s) => (&*s).write(buf),
+            Wire::Tcp(s) => (&*s).write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match *self {
+            Wire::Local(s) => (&*s).flush(),
+            Wire::Tcp(s) => (&*s).flush(),
+        }
+    }
+}
+
+/// A TCP peer has this long to authenticate before it is dropped.
+const TCP_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Conn {
     pub id: u64,
-    stream: Arc<Stream>,
+    stream: Arc<Wire>,
     write: Mutex<()>,
     pub policy: ExecPolicy,
     pub read_only: bool,
@@ -70,6 +105,8 @@ struct Jobs {
 pub struct Shared {
     pub token: String,
     pub pipe: String,
+    /// Bound address of the TCP listener, when enabled.
+    pub tcp: Option<SocketAddr>,
     pub blender_version: String,
     pub headless: bool,
     queue: Sender<Job>,
@@ -142,8 +179,63 @@ pub struct Started {
     pub rx: Receiver<Job>,
 }
 
+/// Binds the TCP listener asked for by BMCP_TCP_LISTEN, if any.
+fn tcp_listener() -> io::Result<Option<TcpListener>> {
+    let Some(addr) = std::env::var(TCP_LISTEN_ENV)
+        .ok()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+    else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind(&addr).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{TCP_LISTEN_ENV}: cannot listen on {addr}: {e}"),
+        )
+    })?;
+    let bound = listener.local_addr()?;
+    if !bound.ip().is_loopback() {
+        eprintln!(
+            "rust-blender-mcp bridge: listening on {bound} beyond this machine; the token is the only protection and travels unencrypted, prefer an SSH tunnel to a loopback address"
+        );
+    }
+    Ok(Some(listener))
+}
+
+/// Accepts connections forever, one thread each, until shutdown.
+fn accept_loop<S>(
+    sh: Arc<Shared>,
+    incoming: impl Iterator<Item = io::Result<S>>,
+    wrap: fn(S) -> io::Result<Wire>,
+) {
+    for incoming in incoming {
+        if sh.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(wire) = incoming.and_then(wrap) else {
+            continue;
+        };
+        let sh = sh.clone();
+        let _ = std::thread::Builder::new()
+            .name("bmcp-conn".into())
+            .spawn(move || {
+                if let Err(e) = serve(wire, sh) {
+                    eprintln!("rust-blender-mcp bridge: connection error: {e}");
+                }
+            });
+    }
+}
+
+fn wrap_tcp(stream: TcpStream) -> io::Result<Wire> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(TCP_HELLO_TIMEOUT))?;
+    Ok(Wire::Tcp(stream))
+}
+
 pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
     let pipe = format!("bmcp-{}-{}", std::process::id(), random_hex(6));
+    let tcp = tcp_listener()?;
     let listener = ListenerOptions::new()
         .name(socket_name(&pipe)?)
         .create_sync()?;
@@ -151,6 +243,10 @@ pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
     let shared = Arc::new(Shared {
         token: random_hex(32),
         pipe,
+        tcp: match &tcp {
+            Some(l) => Some(l.local_addr()?),
+            None => None,
+        },
         blender_version,
         headless,
         queue,
@@ -165,33 +261,33 @@ pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
     let sh = shared.clone();
     std::thread::Builder::new()
         .name("bmcp-accept".into())
-        .spawn(move || {
-            for incoming in listener.incoming() {
-                if sh.shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(stream) = incoming else { continue };
-                let sh = sh.clone();
-                let _ = std::thread::Builder::new()
-                    .name("bmcp-conn".into())
-                    .spawn(move || {
-                        if let Err(e) = serve(stream, sh) {
-                            eprintln!("rust-blender-mcp bridge: connection error: {e}");
-                        }
-                    });
-            }
-        })?;
+        .spawn(move || accept_loop(sh, listener.incoming(), |s| Ok(Wire::Local(s))))?;
+    if let Some(tcp) = tcp {
+        let sh = shared.clone();
+        std::thread::Builder::new()
+            .name("bmcp-accept-tcp".into())
+            .spawn(move || accept_loop(sh, tcp.incoming(), wrap_tcp))?;
+    }
     Ok(Started { shared, rx })
 }
 
-/// Unblocks the accept loop after the shutdown flag is set.
+/// Unblocks the accept loops after the shutdown flag is set.
 pub fn poke(shared: &Shared) {
     if let Ok(name) = socket_name(&shared.pipe) {
         let _ = Stream::connect(name);
     }
+    if let Some(mut addr) = shared.tcp {
+        if addr.ip().is_unspecified() {
+            addr.set_ip(match addr {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+    }
 }
 
-fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
+fn serve(stream: Wire, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
     let hello: Hello = read_frame(&mut &stream)?;
     let error = if hello.proto != PROTO_VERSION {
         Some(format!(
@@ -217,6 +313,10 @@ fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> 
     )?;
     if !ok {
         return Ok(());
+    }
+    if let Wire::Tcp(tcp) = &stream {
+        // Authenticated: requests may now be far apart.
+        tcp.set_read_timeout(None)?;
     }
     let stream = Arc::new(stream);
     let mut rx = &*stream;

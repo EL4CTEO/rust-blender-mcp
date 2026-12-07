@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+// One operation is decoded, run and dropped: boxing the larger argument
+// structs would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Op {
     Ping,
@@ -567,6 +570,10 @@ pub enum ObjectAction {
     Convert,
     /// Lower objects until they rest on what is below them (or on Z=0).
     Drop,
+    /// Place copies of `objects` at seeded random points of `surface`
+    /// (count, seed, scale_range, yaw_range, min_spacing, exclude,
+    /// align_normal). Copies share their data unless linked=false.
+    Scatter,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -602,18 +609,49 @@ pub struct ObjectArgs {
     pub options: Map<String, Value>,
     #[serde(default)]
     pub parent: Option<String>,
+    /// Target collection, created if missing. For scatter the default is
+    /// "Scatter".
     #[serde(default)]
     pub collection: Option<String>,
     /// For create: an existing material to assign.
     #[serde(default)]
     pub material: Option<String>,
-    /// For duplicate: share the mesh data instead of copying it.
+    /// For duplicate: share the mesh data instead of copying it (default
+    /// false). For scatter: default true.
     #[serde(default)]
-    pub linked: bool,
+    pub linked: Option<bool>,
     #[serde(default)]
     pub origin: Option<Value>,
     #[serde(default)]
     pub visible: Option<bool>,
+    /// For scatter: mesh objects (names or globs) to place the copies on.
+    /// Points are spread evenly by area over their upward-facing faces (all
+    /// faces with align_normal=true).
+    #[serde(default)]
+    pub surface: Vec<String>,
+    /// For scatter: objects whose footprint seen from above must stay empty.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// For scatter: how many copies to place (default 20, at most 5000).
+    #[serde(default)]
+    pub count: Option<usize>,
+    /// For scatter: random seed (default 42); the same seed on the same
+    /// scene gives the same placement.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// For scatter: [min, max] factor on the prototype's scale (default [1, 1]).
+    #[serde(default)]
+    pub scale_range: Option<[f64; 2]>,
+    /// For scatter: [min, max] turn around Z in degrees (default [0, 360]).
+    #[serde(default)]
+    pub yaw_range: Option<[f64; 2]>,
+    /// For scatter: tilt copies to the surface normal instead of keeping
+    /// them upright.
+    #[serde(default)]
+    pub align_normal: bool,
+    /// For scatter: minimum distance in XY between two placed copies.
+    #[serde(default)]
+    pub min_spacing: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

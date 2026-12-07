@@ -2,7 +2,7 @@
 
 use crate::client::{CallError, Client};
 use anyhow::{Context, anyhow, bail};
-use bmcp_proto::{ExecPolicy, InstanceFile, Op, app_dir, instances_dir};
+use bmcp_proto::{ExecPolicy, InstanceFile, Op, TCP_LISTEN_ENV, app_dir, instances_dir};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,26 @@ pub struct Config {
     pub read_only: bool,
     pub blender: Option<PathBuf>,
     pub pid: Option<u32>,
+    /// Talk to this bridge over TCP instead of discovering local instances.
+    pub remote: Option<Remote>,
+    /// Make launched instances also listen on TCP at this address.
+    pub tcp_listen: Option<String>,
+}
+
+/// A bridge reached over TCP.
+#[derive(Clone)]
+pub struct Remote {
+    pub addr: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Remote")
+            .field("addr", &self.addr)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 pub struct Sessions {
@@ -224,6 +244,33 @@ impl Sessions {
         Client::connect(info, self.cfg.policy, self.cfg.read_only).await
     }
 
+    /// Refuses lifecycle actions that only make sense for local instances.
+    fn check_local(&self, what: &str) -> anyhow::Result<()> {
+        if let Some(r) = &self.cfg.remote {
+            bail!(
+                "This server is connected to the remote Blender bridge at {} and cannot {what}. Remove --connect to manage local instances.",
+                r.addr
+            );
+        }
+        Ok(())
+    }
+
+    async fn connect_remote(&self, r: &Remote) -> anyhow::Result<Arc<Client>> {
+        let client = Client::connect_tcp(&r.addr, &r.token, self.cfg.policy, self.cfg.read_only)
+            .await
+            .map_err(|e| anyhow!("no reachable Blender bridge at {} ({e:#}).", r.addr))?;
+        if let Some(pid) = self.cfg.pid
+            && pid != client.info.pid
+        {
+            bail!(
+                "The Blender at {} has pid {}, not the pinned {pid}.",
+                r.addr,
+                client.info.pid
+            );
+        }
+        Ok(client)
+    }
+
     /// The connection tools should use, connecting on demand.
     pub async fn client(&self) -> anyhow::Result<Arc<Client>> {
         let mut active = self.active.lock().await;
@@ -231,6 +278,11 @@ impl Sessions {
             return Ok(c.clone());
         }
         *active = None;
+        if let Some(r) = &self.cfg.remote {
+            let client = self.connect_remote(r).await?;
+            *active = Some(client.clone());
+            return Ok(client);
+        }
         let mut last_err = None;
         for info in discover() {
             if self.cfg.pid.is_some_and(|p| p != info.pid) {
@@ -276,6 +328,13 @@ impl Sessions {
 
     pub async fn select(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
         self.check_pid(pid)?;
+        if self.cfg.remote.is_some() {
+            let client = self.client().await?;
+            if client.info.pid != pid {
+                self.check_local("switch to another instance")?;
+            }
+            return Ok(client);
+        }
         let mut active = self.active.lock().await;
         if let Some(client) = active
             .as_ref()
@@ -302,6 +361,7 @@ impl Sessions {
     }
 
     pub async fn close(&self, pid: Option<u32>) -> anyhow::Result<u32> {
+        self.check_local("close it")?;
         let _lifecycle = self.lifecycle.lock().await;
         let pid = match pid {
             Some(pid) => pid,
@@ -356,6 +416,7 @@ impl Sessions {
 
     /// Starts Blender with the bridge loaded and makes it the active instance.
     pub async fn launch(&self, headless: bool, file: Option<&str>) -> anyhow::Result<Arc<Client>> {
+        self.check_local("launch a local instance")?;
         let _lifecycle = self.lifecycle.lock().await;
         if let Some(pid) = self.cfg.pid {
             bail!(
@@ -393,6 +454,9 @@ impl Sessions {
         }
         cmd.args(["--python-exit-code", "1", "--python-expr"])
             .arg(expr);
+        if let Some(addr) = &self.cfg.tcp_listen {
+            cmd.env(TCP_LISTEN_ENV, addr);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

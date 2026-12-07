@@ -15,6 +15,7 @@ pub mod modifier;
 pub mod nodes;
 pub mod object;
 pub mod render;
+pub mod scatter;
 pub mod scene;
 pub mod set;
 pub mod stage;

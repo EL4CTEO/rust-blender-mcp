@@ -1,4 +1,5 @@
-//! Async, multiplexed connection to one Blender instance.
+//! Async, multiplexed connection to one Blender instance, over the local
+//! socket or, for a remote bridge, over TCP. Both carry the same frames.
 
 use anyhow::{Context, bail};
 use bmcp_proto::{
@@ -8,14 +9,19 @@ use bmcp_proto::{
 use interprocess::local_socket::tokio::{Stream, prelude::*};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub type Progress = mpsc::UnboundedSender<(f32, String)>;
+
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct Pending {
     done: oneshot::Sender<Result<Reply, Failure>>,
@@ -30,29 +36,59 @@ pub enum CallError {
 }
 
 pub struct Client {
-    stream: Arc<Stream>,
-    write: Arc<tokio::sync::Mutex<()>>,
+    write: Arc<tokio::sync::Mutex<Writer>>,
     reader: JoinHandle<()>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     next: AtomicU64,
     closed: Arc<AtomicBool>,
     pub ack: HelloAck,
     pub info: InstanceFile,
+    /// Address of the bridge when connected over TCP rather than locally.
+    pub remote: Option<String>,
 }
 
-async fn send<T: Serialize>(stream: &Stream, msg: &T) -> anyhow::Result<()> {
+/// One half of a local socket shared with the other half: `&Stream` reads
+/// and writes on its own.
+struct LocalHalf(Arc<Stream>);
+
+impl AsyncRead for LocalHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut &*self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LocalHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut &*self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut &*self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut &*self.0).poll_shutdown(cx)
+    }
+}
+
+async fn send<T: Serialize>(w: &mut Writer, msg: &T) -> anyhow::Result<()> {
     let buf = encode(msg)?;
-    write_frame(stream, &buf).await?;
+    write_frame(w, &buf).await?;
     Ok(())
 }
 
-async fn write_frame(mut stream: &Stream, frame: &[u8]) -> std::io::Result<()> {
-    stream.write_all(frame).await?;
-    stream.flush().await
+async fn write_frame(w: &mut Writer, frame: &[u8]) -> std::io::Result<()> {
+    w.write_all(frame).await?;
+    w.flush().await
 }
 
-async fn recv<T: DeserializeOwned>(stream: &Stream) -> anyhow::Result<T> {
-    let mut r = stream;
+async fn recv<T: DeserializeOwned>(r: &mut Reader) -> anyhow::Result<T> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -64,38 +100,104 @@ async fn recv<T: DeserializeOwned>(stream: &Stream) -> anyhow::Result<T> {
     Ok(decode(&body)?)
 }
 
+/// Sends Hello and waits for the bridge to accept it.
+async fn handshake(
+    reader: &mut Reader,
+    writer: &mut Writer,
+    token: &str,
+    policy: ExecPolicy,
+    read_only: bool,
+) -> anyhow::Result<HelloAck> {
+    let hello = Hello {
+        proto: PROTO_VERSION,
+        token: token.to_string(),
+        client: format!("rust-blender-mcp {}", env!("CARGO_PKG_VERSION")),
+        policy,
+        read_only,
+    };
+    send(writer, &hello).await?;
+    let ack: HelloAck = tokio::time::timeout(Duration::from_secs(5), recv(reader))
+        .await
+        .context("handshake timed out")??;
+    if !ack.ok {
+        bail!(
+            "Blender refused the connection: {}",
+            ack.error.unwrap_or_default()
+        );
+    }
+    Ok(ack)
+}
+
 impl Client {
+    /// Connects to a Blender on this machine through its local socket.
     pub async fn connect(
         info: InstanceFile,
         policy: ExecPolicy,
         read_only: bool,
     ) -> anyhow::Result<Arc<Self>> {
-        let stream = Stream::connect(socket_name(&info.pipe)?).await?;
-        let hello = Hello {
-            proto: PROTO_VERSION,
-            token: info.token.clone(),
-            client: format!("rust-blender-mcp {}", env!("CARGO_PKG_VERSION")),
-            policy,
-            read_only,
-        };
-        send(&stream, &hello).await?;
-        let ack: HelloAck = tokio::time::timeout(Duration::from_secs(5), recv(&stream))
+        let stream = Arc::new(Stream::connect(socket_name(&info.pipe)?).await?);
+        let mut reader: Reader = Box::new(LocalHalf(stream.clone()));
+        let mut writer: Writer = Box::new(LocalHalf(stream));
+        let ack = handshake(&mut reader, &mut writer, &info.token, policy, read_only).await?;
+        Ok(Self::spawn(reader, writer, ack, info, None))
+    }
+
+    /// Connects to a bridge listening on TCP (BMCP_TCP_LISTEN), on this
+    /// machine, across the network or through an SSH tunnel.
+    pub async fn connect_tcp(
+        addr: &str,
+        token: &str,
+        policy: ExecPolicy,
+        read_only: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .with_context(|| format!("connecting to {addr} timed out"))?
+        .with_context(|| format!("connecting to {addr}"))?;
+        stream.set_nodelay(true)?;
+        let (read, write) = stream.into_split();
+        let mut reader: Reader = Box::new(read);
+        let mut writer: Writer = Box::new(write);
+        let ack = handshake(&mut reader, &mut writer, token, policy, read_only)
             .await
-            .context("handshake timed out")??;
-        if !ack.ok {
-            bail!(
-                "Blender refused the connection: {}",
-                ack.error.unwrap_or_default()
-            );
-        }
-        let stream = Arc::new(stream);
+            .with_context(|| format!("Blender bridge at {addr}"))?;
+        let info = InstanceFile {
+            pid: ack.pid,
+            pipe: format!("tcp:{addr}"),
+            token: token.to_string(),
+            blender_version: ack.blender_version.clone(),
+            bridge_version: ack.bridge_version.clone(),
+            headless: ack.headless,
+            started_unix: 0,
+            tcp: Some(addr.to_string()),
+        };
+        Ok(Self::spawn(
+            reader,
+            writer,
+            ack,
+            info,
+            Some(addr.to_string()),
+        ))
+    }
+
+    /// Starts the reader task that routes replies to their callers.
+    fn spawn(
+        mut reader: Reader,
+        writer: Writer,
+        ack: HelloAck,
+        info: InstanceFile,
+        remote: Option<String>,
+    ) -> Arc<Self> {
         let pending: Arc<Mutex<HashMap<u64, Pending>>> = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let reader = {
-            let (stream, pending, closed) = (stream.clone(), pending.clone(), closed.clone());
+        let task = {
+            let (pending, closed) = (pending.clone(), closed.clone());
             tokio::spawn(async move {
                 loop {
-                    match recv::<BridgeMsg>(&stream).await {
+                    match recv::<BridgeMsg>(&mut reader).await {
                         Ok(BridgeMsg::Progress {
                             id,
                             fraction,
@@ -123,27 +225,26 @@ impl Client {
                 pending.lock().unwrap().clear();
             })
         };
-        Ok(Arc::new(Self {
-            stream,
-            write: Default::default(),
-            reader,
+        Arc::new(Self {
+            write: Arc::new(tokio::sync::Mutex::new(writer)),
+            reader: task,
             pending,
             next: AtomicU64::new(1),
             closed,
             ack,
             info,
-        }))
+            remote,
+        })
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    async fn write_frame(&self, frame: &[u8]) {
+    async fn write_frame(&self, w: &mut Writer, frame: &[u8]) {
         if !self.is_closed()
             && !matches!(
-                tokio::time::timeout(Duration::from_secs(30), write_frame(&self.stream, frame))
-                    .await,
+                tokio::time::timeout(Duration::from_secs(30), write_frame(w, frame)).await,
                 Ok(Ok(()))
             )
         {
@@ -179,8 +280,8 @@ impl Client {
         // the MCP caller cancels. Its Cancel frame follows under the same lock.
         let client = self.clone();
         tokio::spawn(async move {
-            let _write = write;
-            client.write_frame(&frame).await;
+            let mut write = write;
+            client.write_frame(&mut write, &frame).await;
         });
         let mut guard = CancelOnDrop {
             client: self.clone(),
@@ -227,9 +328,9 @@ impl Drop for CancelOnDrop {
         let (client, id) = (self.client.clone(), self.id);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _write = client.write.lock().await;
+                let mut write = client.write.lock().await;
                 if let Ok(frame) = encode(&ClientMsg::Cancel { id }) {
-                    client.write_frame(&frame).await;
+                    client.write_frame(&mut write, &frame).await;
                 }
             });
         }

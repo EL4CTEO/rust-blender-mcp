@@ -646,3 +646,182 @@ fn policies(pid: u32) {
         json!({"action": "delete", "objects": ["E2E_NoExec"]}),
     );
 }
+
+/// The instance file a bridge writes, where dirs::data_local_dir puts it.
+fn instance_file(pid: u32) -> std::path::PathBuf {
+    let home = || std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+    let base = if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set"))
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join(".local/share"))
+    };
+    base.join("rust-blender-mcp")
+        .join("instances")
+        .join(format!("{pid}.json"))
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn tcp_remote_bridge_and_deterministic_scatter() {
+    // A headless Blender that also listens on TCP, on any free port.
+    let mut host = Mcp::start_with(&["--tcp-listen", "127.0.0.1:0"]);
+    let launched = host.ok("session", json!({"action": "launch", "headless": true}));
+    let pid: u32 = launched
+        .text
+        .split("pid ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no pid in {}", launched.text));
+    assert!(
+        launched.text.contains("also on tcp 127.0.0.1:"),
+        "{}",
+        launched.text
+    );
+
+    // Part A: deterministic scattering.
+    host.ok(
+        "object",
+        json!({"action": "create", "kind": "plane", "name": "Ground", "options": {"size": 10}}),
+    );
+    host.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Road", "options": {"size": 2}}),
+    );
+    host.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Prop", "options": {"size": 0.3},
+               "location": [20, 0, 0]}),
+    );
+    let args = json!({"action": "scatter", "objects": ["Prop"], "surface": ["Ground"],
+                      "exclude": ["Road"], "count": 15, "seed": 123, "min_spacing": 0.5,
+                      "scale_range": [0.8, 1.2]});
+    let first = host.ok("object", args.clone());
+    let data = &first.data;
+    assert_eq!(data["placed"], 15, "{}\n{data}", first.text);
+    assert_eq!(data["collection"], "Scatter", "{data}");
+    assert_eq!(data["linked"], true, "{data}");
+    assert!(data["rejected"]["total"].is_u64(), "{data}");
+    let instances = data["instances"].as_array().expect("instances are listed");
+    assert_eq!(instances.len(), 15);
+    let points: Vec<[f64; 3]> = instances
+        .iter()
+        .map(|i| {
+            let l = i["location"].as_array().unwrap();
+            [0, 1, 2].map(|k| l[k].as_f64().unwrap())
+        })
+        .collect();
+    for (i, p) in points.iter().enumerate() {
+        assert!(p[2].abs() < 1e-9, "not on Ground: {p:?}");
+        assert!(
+            p[0].abs() <= 5.0 + 1e-9 && p[1].abs() <= 5.0 + 1e-9,
+            "off Ground: {p:?}"
+        );
+        assert!(
+            p[0].abs() >= 1.0 - 1e-9 || p[1].abs() >= 1.0 - 1e-9,
+            "inside Road: {p:?}"
+        );
+        let s = instances[i]["scale"].as_f64().unwrap();
+        assert!((0.8..=1.2).contains(&s), "scale {s}");
+        for q in &points[i + 1..] {
+            let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+            assert!(d >= 0.5 - 1e-9, "{p:?} and {q:?} are {d} apart");
+        }
+    }
+    // The copies really are in Blender, sharing one mesh, on the ground.
+    let shared = host.ok(
+        "exec",
+        json!({"code": "objs = D.collections['Scatter'].objects\n(D.objects['Prop'].data.users, len(objs), len({o.data.name for o in objs}), max(abs(o.matrix_world.translation.z) for o in objs) < 1e-5)",
+               "read_only": true}),
+    );
+    assert!(shared.text.contains("(16, 15, 1, True)"), "{}", shared.text);
+
+    // Same seed, same scene: same placement.
+    let mut again_args = args.clone();
+    again_args["collection"] = json!("Scatter2");
+    let again = host.ok("object", again_args);
+    let strip = |v: &Value| -> Vec<Value> {
+        v["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| json!([i["location"], i["yaw"], i["scale"]]))
+            .collect()
+    };
+    assert_eq!(strip(&first.data), strip(&again.data));
+    let mut other_args = args.clone();
+    other_args["seed"] = json!(124);
+    other_args["collection"] = json!("Scatter3");
+    let other = host.ok("object", other_args);
+    assert_ne!(strip(&first.data), strip(&other.data));
+    let bad = host.call(
+        "object",
+        json!({"action": "scatter", "objects": ["Prop"], "count": 3}),
+    );
+    assert!(bad.error && bad.text.contains("surface"), "{}", bad.text);
+
+    // Part B: a second server reaching the same Blender over TCP only.
+    let info: Value = serde_json::from_slice(
+        &std::fs::read(instance_file(pid)).expect("instance file is readable"),
+    )
+    .unwrap();
+    let tcp = info["tcp"].as_str().expect("tcp address is recorded");
+    let token = info["token"].as_str().unwrap();
+    assert!(
+        tcp.starts_with("127.0.0.1:") && !tcp.ends_with(":0"),
+        "{tcp}"
+    );
+
+    let mut intruder = Mcp::start_with(&["--connect", tcp, "--token", "not-the-token"]);
+    let refused = intruder.call("scene", json!({}));
+    assert!(
+        refused.error && refused.text.contains("bad token"),
+        "{}",
+        refused.text
+    );
+    drop(intruder);
+
+    let mut remote = Mcp::start_with(&["--connect", tcp, "--token", token]);
+    let seen = remote.ok("scene", json!({}));
+    assert!(
+        seen.text.contains("Ground") && seen.text.contains("Prop"),
+        "{}",
+        seen.text
+    );
+    let made = remote.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "TCP_Cube", "location": [0, 0, 3]}),
+    );
+    assert!(made.text.contains("TCP_Cube"), "{}", made.text);
+    let listed = remote.ok("session", json!({"action": "list"}));
+    assert!(
+        listed.text.contains(&format!("pid {pid}")) && listed.text.contains("remote tcp"),
+        "{}",
+        listed.text
+    );
+    let launch = remote.call("session", json!({"action": "launch", "headless": true}));
+    assert!(
+        launch.error && launch.text.contains("remote"),
+        "{}",
+        launch.text
+    );
+    let scattered = remote.ok(
+        "object",
+        json!({"action": "scatter", "objects": ["Prop"], "surface": ["Ground"], "count": 3,
+               "collection": "RemoteScatter", "linked": false}),
+    );
+    assert_eq!(scattered.data["placed"], 3, "{}", scattered.text);
+    assert_eq!(scattered.data["linked"], false);
+    drop(remote);
+
+    // The local connection is untouched and sees what came over TCP.
+    let after = host.ok("scene", json!({}));
+    assert!(after.text.contains("TCP_Cube"), "{}", after.text);
+    host.ok("session", json!({"action": "close"}));
+    assert!(!instance_file(pid).exists());
+}

@@ -105,6 +105,7 @@ fn error_result(text: impl Into<String>) -> CallToolResult {
 }
 
 pub fn reply_to_result(reply: Reply) -> CallToolResult {
+    let data = reply.data;
     let mut content = Vec::with_capacity(1 + reply.blobs.len());
     if !reply.text.is_empty() {
         content.push(ContentBlock::text(reply.text));
@@ -117,7 +118,10 @@ pub fn reply_to_result(reply: Reply) -> CallToolResult {
             ));
         }
     }
-    CallToolResult::success(content)
+    let mut result = CallToolResult::success(content);
+    // Only objects are valid structured content in MCP.
+    result.structured_content = data.filter(Value::is_object);
+    result
 }
 
 impl BlenderServer {
@@ -477,7 +481,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text and curves; transform; duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text and curves; transform; duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -581,17 +585,28 @@ impl BlenderServer {
     ) -> Result<CallToolResult, McpError> {
         let describe = |c: &crate::client::Client| {
             format!(
-                "pid {} | Blender {} | {}",
+                "pid {} | Blender {} | {}{}",
                 c.info.pid,
                 c.ack.blender_version,
                 if c.ack.headless {
                     "headless"
                 } else {
                     "interactive"
+                },
+                match (&c.remote, &c.info.tcp) {
+                    (Some(addr), _) => format!(" | remote tcp {addr}"),
+                    (None, Some(addr)) => format!(" | also on tcp {addr}"),
+                    (None, None) => String::new(),
                 }
             )
         };
         Ok(match args.action {
+            SessionAction::List if self.sessions.cfg.remote.is_some() => {
+                match self.sessions.client().await {
+                    Ok(c) => text_result(format!("* {}\n(* = active)", describe(&c))),
+                    Err(e) => error_result(format!("{e:#}")),
+                }
+            }
             SessionAction::List => {
                 let active = self.sessions.active_pid().await;
                 let found = discover();

@@ -253,12 +253,11 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
         Some(c) => Some(ensure_collection(py, c)?),
         None => None,
     };
+    let linked = a.linked.unwrap_or(false);
     let mut made = Vec::new();
     for o in objs {
         let copy = o.call_method0("copy")?;
-        if !a.linked
-            && let Some(d) = o.opt("data")?
-        {
+        if !linked && let Some(d) = o.opt("data")? {
             copy.setattr("data", d.call_method0("copy")?)?;
         }
         match &target {
@@ -285,7 +284,7 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     Ok(Reply::text(format!(
         "Duplicated {} object(s){}:\n{}",
         made.len(),
-        if a.linked { " sharing their data" } else { "" },
+        if linked { " sharing their data" } else { "" },
         lines.join("\n")
     )))
 }
@@ -601,5 +600,6 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             Ok(Reply::text(format!("Converted {}.", names(&objs))))
         }
         ObjectAction::Drop => drop_down(py, &objs),
+        ObjectAction::Scatter => crate::ops::scatter::run(py, a, &objs),
     }
 }

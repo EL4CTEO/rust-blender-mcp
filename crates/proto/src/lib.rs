@@ -16,6 +16,9 @@ pub const PROTO_VERSION: u32 = 1;
 /// Upper bound for one frame (512 MiB): large enough for bulk mesh data.
 pub const MAX_FRAME: usize = 512 << 20;
 pub const APP_DIR: &str = "rust-blender-mcp";
+/// Environment variable that makes the bridge also listen on TCP, e.g.
+/// `127.0.0.1:19876` (or port 0 for any free port). Unset: local socket only.
+pub const TCP_LISTEN_ENV: &str = "BMCP_TCP_LISTEN";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
@@ -87,6 +90,10 @@ pub struct InstanceFile {
     pub bridge_version: String,
     pub headless: bool,
     pub started_unix: u64,
+    /// Address of the optional TCP listener (enabled with BMCP_TCP_LISTEN),
+    /// as actually bound: the real port when port 0 was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
 }
 
 // One message is decoded, handled and dropped: boxing the request would only
@@ -267,5 +274,26 @@ mod tests {
         };
         let buf = encode(&req).unwrap();
         let _: ClientMsg = read_frame(&mut &buf[..]).unwrap();
+    }
+
+    #[test]
+    fn older_shapes_still_parse() {
+        let old = r#"{"pid": 1, "pipe": "p", "token": "t", "blender_version": "5.2",
+                      "bridge_version": "0.2.3", "headless": true, "started_unix": 0}"#;
+        let info: InstanceFile = serde_json::from_str(old).unwrap();
+        assert!(info.tcp.is_none());
+        assert!(!serde_json::to_string(&info).unwrap().contains("tcp"));
+        let dup: ObjectArgs =
+            serde_json::from_str(r#"{"action": "duplicate", "objects": ["A"], "linked": true}"#)
+                .unwrap();
+        assert_eq!(dup.linked, Some(true));
+        let scatter: ObjectArgs =
+            serde_json::from_str(r#"{"action": "scatter", "objects": ["A"], "surface": ["B"]}"#)
+                .unwrap();
+        assert_eq!(scatter.action, ObjectAction::Scatter);
+        assert_eq!(
+            (scatter.linked, scatter.count, scatter.seed),
+            (None, None, None)
+        );
     }
 }
