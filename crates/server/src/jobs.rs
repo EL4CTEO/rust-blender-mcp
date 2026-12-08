@@ -1017,9 +1017,12 @@ mod tests {
             1
         );
         assert!(jobs.cancel("render-1-1", Some(8)).is_err());
+        let image = jobs
+            .output_for_image("render-1-1", None, None, Some(8))
+            .unwrap_err();
         assert!(
-            jobs.output_for_image("render-1-1", None, None, Some(8))
-                .is_err()
+            image.to_string().contains("belongs to instance 7"),
+            "{image}"
         );
     }
 

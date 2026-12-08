@@ -6278,6 +6278,18 @@ fn instance_argument_routes_a_call_whatever_is_active() {
         json!({"action": "cancel", "job_id": job_id, "instance": first}),
     );
 
+    // A pid that contradicts the named instance closes nothing.
+    let mixed = mcp.call(
+        "session",
+        json!({"action": "close", "pid": second, "instance": first}),
+    );
+    assert!(
+        mixed.error && mixed.text.contains("is not the instance"),
+        "{}",
+        mixed.text
+    );
+    mcp.ok("scene", json!({"instance": second}));
+
     // Closing the named one leaves the active one running.
     mcp.ok("session", json!({"action": "close", "instance": first}));
     let closed = mcp.call("scene", json!({"instance": first}));

@@ -482,15 +482,16 @@ impl Sessions {
     pub async fn close(&self, pid: Option<u32>) -> anyhow::Result<u32> {
         self.check_local("close it")?;
         let _lifecycle = self.lifecycle.lock().await;
-        let pid = match pid {
-            Some(pid) => pid,
-            None => match routed_pid() {
-                Some(pid) => pid,
-                None => self
-                    .active_pid()
-                    .await
-                    .context("No active Blender to close.")?,
-            },
+        let pid = match (pid, routed_pid()) {
+            // Never guessed: the wrong one would lose another agent's scene.
+            (Some(pid), Some(named)) if pid != named => {
+                bail!("pid {pid} is not the instance this call names ({named}).")
+            }
+            (Some(pid), _) | (None, Some(pid)) => pid,
+            (None, None) => self
+                .active_pid()
+                .await
+                .context("No active Blender to close.")?,
         };
         self.check_pid(pid)?;
         if !self
