@@ -6436,3 +6436,31 @@ fn instance_argument_routes_a_call_whatever_is_active() {
     mcp.ok("scene", json!({"instance": second}));
     mcp.ok("session", json!({"action": "close"}));
 }
+
+/// A headless look renders, which leaves a Render Result image behind. The
+/// next undo has to undo the agent's own edit, not that image (issue 33).
+#[test]
+#[ignore = "needs Blender installed"]
+fn undo_after_look_undoes_the_edit() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [3, 0, 0]}),
+    );
+    mcp.ok(
+        "look",
+        json!({"view": "angles", "targets": ["Cube"], "shading": "material", "size": 128, "angles": ["front", "iso"]}),
+    );
+    let undone = mcp.ok("undo", json!({}));
+    assert!(
+        undone.text.contains("Cube: location"),
+        "undo spent itself on the look: {}",
+        undone.text
+    );
+    assert!(undone.text.contains("Undid 1 of 1"), "{}", undone.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
