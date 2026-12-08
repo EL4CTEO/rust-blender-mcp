@@ -4,7 +4,7 @@
 use crate::assets::{self, AssetKind};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
-use crate::sessions::{Sessions, discover};
+use crate::sessions::{Sessions, discover, find_blender};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
@@ -347,7 +347,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. post denoises, grades and makes exposure variants of saved images (files, globs) in a background Blender, reporting size, sha256 and noise of each output. For quick checks use look."
     )]
     async fn render(
         &self,
@@ -356,7 +356,46 @@ impl BlenderServer {
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let max_side = args.preview_size.unwrap_or(1024);
+        if args.action != RenderAction::Post {
+            let stray = crate::post::stray_fields(&args);
+            if !stray.is_empty() {
+                return Ok(error_result(format!(
+                    "{} only apply to action=post",
+                    stray.join(", ")
+                )));
+            }
+        }
         match args.action {
+            RenderAction::Post => {
+                if self.sessions.cfg.read_only {
+                    return Ok(error_result("Denied: the server is in read-only mode."));
+                }
+                // Post runs its own Blender: later calls need not wait for it.
+                crate::order::let_next_go();
+                let blender = match find_blender(self.sessions.cfg.blender.as_deref()) {
+                    Ok(b) => b,
+                    Err(e) => return Ok(error_result(format!("{e:#}"))),
+                };
+                match crate::post::run(&blender, &args, max_side).await {
+                    Ok(out) => {
+                        let mut content = vec![ContentBlock::text(out.text)];
+                        if let Some(jpeg) = out.sheet {
+                            content.push(ContentBlock::image(
+                                base64::engine::general_purpose::STANDARD.encode(jpeg),
+                                "image/jpeg",
+                            ));
+                        }
+                        let mut res = if out.failed {
+                            CallToolResult::error(content)
+                        } else {
+                            CallToolResult::success(content)
+                        };
+                        res.structured_content = Some(out.data);
+                        Ok(res)
+                    }
+                    Err(e) => Ok(error_result(format!("{e:#}"))),
+                }
+            }
             RenderAction::Start => {
                 if self.sessions.cfg.read_only {
                     return Ok(error_result("Denied: the server is in read-only mode."));
