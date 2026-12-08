@@ -201,7 +201,6 @@ impl BlenderServer {
         self.call_with(op, None).await
     }
 
-    /// Like call, forwarding progress events from Blender to the sender.
     /// The reply when no Blender can be reached, with what to do about it.
     fn no_blender(&self, e: anyhow::Error) -> CallToolResult {
         error_result(if self.sessions.cfg.remote.is_some() {
@@ -215,6 +214,7 @@ impl BlenderServer {
         })
     }
 
+    /// Like call, forwarding progress events from Blender to the sender.
     #[allow(
         clippy::result_large_err,
         reason = "the error is the finished tool result, returned as it is"
