@@ -4,7 +4,7 @@
 use crate::assets::{self, AssetKind};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
-use crate::sessions::{Sessions, discover};
+use crate::sessions::{Sessions, discover, routed, routed_pid};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
@@ -31,6 +31,14 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
+
+/// What every tool takes on top of its own arguments.
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Routing {
+    /// Pid of the Blender instance this call is for. Default: the active one.
+    #[serde(default)]
+    instance: Option<u32>,
+}
 
 #[derive(Clone)]
 pub struct BlenderServer {
@@ -167,7 +175,13 @@ fn instance_json(
 impl BlenderServer {
     pub fn new(sessions: Arc<Sessions>) -> Self {
         let mut tool_router = Self::tool_router();
+        let routing = serde_json::to_value(schemars::schema_for!(Routing)).unwrap_or_default();
         for route in tool_router.map.values_mut() {
+            let mut schema = route.attr.input_schema.as_ref().clone();
+            if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+                properties.insert("instance".into(), routing["properties"]["instance"].clone());
+            }
+            route.attr.input_schema = Arc::new(schema);
             crate::schema::compact_tool(&mut route.attr);
         }
         Self {
@@ -188,6 +202,19 @@ impl BlenderServer {
     }
 
     /// Like call, forwarding progress events from Blender to the sender.
+    /// The reply when no Blender can be reached, with what to do about it.
+    fn no_blender(&self, e: anyhow::Error) -> CallToolResult {
+        error_result(if self.sessions.cfg.remote.is_some() {
+            format!(
+                "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
+            )
+        } else {
+            format!(
+                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+            )
+        })
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "the error is the finished tool result, returned as it is"
@@ -197,17 +224,11 @@ impl BlenderServer {
         op: Op,
         progress: Option<Progress>,
     ) -> Result<Reply, CallToolResult> {
-        let client = self.sessions.client().await.map_err(|e| {
-            error_result(if self.sessions.cfg.remote.is_some() {
-                format!(
-                    "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
-                )
-            } else {
-                format!(
-                    "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
-                )
-            })
-        })?;
+        let client = self
+            .sessions
+            .client()
+            .await
+            .map_err(|e| self.no_blender(e))?;
         match client.call(op, progress).await {
             Ok(reply) => Ok(reply),
             Err(CallError::Failed(f)) => Err(error_result(match f.kind {
@@ -374,6 +395,12 @@ impl BlenderServer {
                     return Ok(error_result(format!("Invalid arguments: {e}")));
                 }
                 let mut args = args;
+                // One Blender plans, checkpoints and owns the job, whatever
+                // becomes active meanwhile.
+                let instance = match self.sessions.client().await {
+                    Ok(client) => client.info.pid,
+                    Err(e) => return Ok(self.no_blender(e)),
+                };
                 let id = RenderJobs::next_id();
                 if args.output.is_none() {
                     let base = std::env::temp_dir()
@@ -387,7 +414,8 @@ impl BlenderServer {
                     }
                 }
                 // The editing Blender checks every argument and lists the cells.
-                let mut plan = match self.call(Op::Render(args.clone())).await {
+                let planned = routed(Some(instance), self.call(Op::Render(args.clone()))).await;
+                let mut plan = match planned {
                     Ok(reply) => reply.data.unwrap_or_default(),
                     Err(e) => return Ok(e),
                 };
@@ -413,14 +441,12 @@ impl BlenderServer {
                         .unwrap_or(0)
                 ));
                 let ckpt_s = ckpt.to_string_lossy().replace('\\', "/");
-                if let Err(e) = self
-                    .call(Op::File(FileArgs {
-                        action: FileAction::SaveCopy,
-                        path: Some(ckpt_s),
-                        ..Default::default()
-                    }))
-                    .await
-                {
+                let save = Op::File(FileArgs {
+                    action: FileAction::SaveCopy,
+                    path: Some(ckpt_s),
+                    ..Default::default()
+                });
+                if let Err(e) = routed(Some(instance), self.call(save)).await {
                     let _ = std::fs::remove_file(&ckpt);
                     return Ok(e);
                 }
@@ -435,6 +461,7 @@ impl BlenderServer {
                 plan["warnings"] = json!(warnings);
                 match self.jobs.start(
                     id,
+                    Some(instance),
                     self.sessions.cfg.blender.as_deref(),
                     self.sessions.cfg.factory_startup,
                     ckpt,
@@ -474,7 +501,7 @@ impl BlenderServer {
                     Err(e) => Ok(error_result(format!("{e:#}"))),
                 }
             }
-            RenderAction::Status => match self.jobs.status(args.job_id.as_deref()) {
+            RenderAction::Status => match self.jobs.status(args.job_id.as_deref(), routed_pid()) {
                 Ok((text, data)) => {
                     let mut res = text_result(text);
                     res.structured_content = Some(data);
@@ -486,7 +513,7 @@ impl BlenderServer {
                 let Some(id) = args.job_id.as_deref() else {
                     return Ok(error_result("cancel needs job_id"));
                 };
-                match self.jobs.cancel(id) {
+                match self.jobs.cancel(id, routed_pid()) {
                     Ok((text, data)) => {
                         let mut res = text_result(text);
                         res.structured_content = Some(data);
@@ -503,6 +530,7 @@ impl BlenderServer {
                     id,
                     args.camera.as_deref(),
                     args.pass.as_deref(),
+                    routed_pid(),
                 ) {
                     Ok(v) => v,
                     Err(e) => return Ok(error_result(format!("{e:#}"))),
@@ -826,6 +854,12 @@ impl BlenderServer {
         &self,
         Parameters(args): Parameters<BatchArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // A batch runs in one Blender; a step cannot go to another.
+        if args.steps.iter().any(|s| s.args.contains_key("instance")) {
+            return Ok(error_result(
+                "Invalid arguments: instance goes on the batch call itself, not on a step.",
+            ));
+        }
         // A bridge that predates batch could not even decode the request.
         if let Ok(client) = self.sessions.client().await
             && !client.ack.capabilities.iter().any(|c| c == "batch")
@@ -964,7 +998,14 @@ impl BlenderServer {
                 .launch(args.headless, args.file.as_deref(), args.factory_startup)
                 .await
             {
-                Ok(c) => active_result("Launched and active", &c),
+                Ok(c) => {
+                    let mut result = active_result("Launched and active", &c);
+                    result.content.push(ContentBlock::text(format!(
+                        "Pass instance={} on every call to stay on this instance when other agents share this server.",
+                        c.info.pid
+                    )));
+                    result
+                }
                 Err(e) => error_result(format!("{e:#}")),
             },
             SessionAction::Close => match self.sessions.close(args.pid).await {
@@ -1047,16 +1088,28 @@ impl ServerHandler for BlenderServer {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        // Taken out here so no tool's own arguments have to know about it.
+        let instance = request
+            .arguments
+            .as_mut()
+            .and_then(|a| a.remove("instance"))
+            .unwrap_or_default();
+        let Ok(Routing { instance }) = serde_json::from_value(json!({"instance": instance})) else {
+            return Ok(error_result(
+                "Invalid arguments: instance must be the pid of a Blender instance (session action=list shows them).",
+            )
+            .into());
+        };
         let cancelled = context.ct.clone();
         let turn = context.extensions.remove::<Arc<crate::order::Turn>>();
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancelled.cancelled() => Ok(error_result("Request cancelled.").into()),
-            reply = crate::order::in_turn(turn, self.tool_router.call(call)) => reply,
+            reply = routed(instance, crate::order::in_turn(turn, self.tool_router.call(call))) => reply,
         }
     }
 
