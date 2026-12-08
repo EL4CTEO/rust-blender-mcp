@@ -393,8 +393,12 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         text: out,
         data: rich.map(|_| {
             let end = a.offset + rich_rows.len();
-            json!({"total": total, "offset": a.offset, "objects": rich_rows,
-                   "next_offset": (end < total).then_some(end)})
+            let mut data = json!({"total": total, "offset": a.offset, "objects": rich_rows});
+            // Absent at the end of the list, as in every other paged listing.
+            if end < total {
+                data["next_offset"] = json!(end);
+            }
+            data
         }),
         ..Default::default()
     })

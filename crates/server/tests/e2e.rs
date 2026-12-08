@@ -6675,14 +6675,16 @@ fn heavy_scene_reads_are_fast_and_bounded() {
     );
     let deps = mcp.ok("file", json!({"action": "deps"}));
     assert!(
-        deps.text
-            .starts_with("Dependencies: 1 missing, 0 packed, 2 ok external (2 files checked in "),
+        deps.text.starts_with(
+            "Dependencies: 1 missing, 0 packed, 2 ok external.
+"
+        ),
         "{}",
         deps.text
     );
     let audit = mcp.ok("measure", json!({"action": "check", "profile": "scene"}));
     assert!(
-        audit.text.contains("2 files checked in ") && audit.text.contains("missing image 'ImgC'"),
+        audit.text.starts_with("Scene audit (") && audit.text.contains("missing image 'ImgC'"),
         "{}",
         audit.text
     );

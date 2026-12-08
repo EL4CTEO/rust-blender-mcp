@@ -14,8 +14,8 @@
 
 - Heavy-scene collection lookups build one object-to-collections map per call, including scene master collections, instead of scanning all collections for every object.
 - `scene` listings and `measure action=bounds` stop near a 100 KB row budget and report the next offset. Bounds accepts `limit` and `offset`; oversized scene rows become short omission records so pagination advances.
-- File dependencies and scene audits deduplicate filesystem checks, run them in parallel with the Python GIL released, and report their elapsed time.
-- Datablock inspection iterates only the displayed RNA collection items. Read-write `exec` calls with no detected change explain that the file is still marked changed and recommend `read_only=true` for queries.
+- File dependencies and scene audits deduplicate filesystem checks, check them up to eight at a time with the Python GIL released, and report the elapsed time when a check is slow or large.
+- Datablock inspection iterates only the displayed RNA collection items. Read-write `exec` calls with no detected change explain that the file is still marked changed and recommend `read_only=true` for scripts that only read.
 
 ## 0.5.0
 

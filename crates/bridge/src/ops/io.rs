@@ -854,7 +854,7 @@ fn file_deps(py: Python<'_>) -> OpResult {
         }
     }
     let mut out = format!(
-        "Dependencies: {} missing, {} packed, {} ok external ({}).\n",
+        "Dependencies: {} missing, {} packed, {} ok external{}.\n",
         missing.len(),
         packed.len(),
         ok.len(),

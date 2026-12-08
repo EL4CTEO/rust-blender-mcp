@@ -234,7 +234,7 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
     }
 
     let mut out = format!(
-        "Scene audit ({} object(s), {}):\n",
+        "Scene audit ({} object(s){}):\n",
         objects.len(),
         checked.line()
     );

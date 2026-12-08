@@ -1,7 +1,7 @@
-//! Whether files exist, checked off Blender's main thread. One stat on a busy
-//! network share can take a second or more, so a scene with thousands of
-//! images used to block Blender for minutes; the paths are now collected under
-//! the GIL, then checked once each, in parallel, with the GIL released.
+//! Whether files exist. One stat on a busy network share can take a second or
+//! more, so a scene with thousands of images used to wait on them one by one;
+//! the paths are now collected under the GIL, then checked once each, up to a
+//! few at a time, with the GIL released. The call still waits for all of them.
 
 use pyo3::prelude::*;
 use std::collections::HashMap;
@@ -58,9 +58,14 @@ impl Checked {
         self.files.get(path).copied().unwrap_or(false)
     }
 
-    /// "N files checked in X s".
+    /// ", N files checked in X s" for a slow or large check, so that the reply
+    /// for an ordinary scene does not carry a timing that changes every call.
     pub fn line(&self) -> String {
-        format!("{} files checked in {:.2} s", self.files.len(), self.secs)
+        if self.secs >= 1.0 || self.files.len() >= 100 {
+            format!(", {} files checked in {:.2} s", self.files.len(), self.secs)
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -118,8 +123,10 @@ mod tests {
             files: are_files(&["/a/x".into(), "/a/x".into(), "/a/y".into()]),
             secs: 0.25,
         };
-        assert_eq!(c.line(), "2 files checked in 0.25 s");
+        assert_eq!(c.line(), "");
         assert!(!c.is_file("/a/x"));
         assert!(!c.is_file("/never/asked"));
+        let slow = Checked { secs: 1.5, ..c };
+        assert_eq!(slow.line(), ", 2 files checked in 1.50 s");
     }
 }

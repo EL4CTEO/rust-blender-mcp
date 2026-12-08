@@ -1383,6 +1383,13 @@ pub fn run(py: Python<'_>, a: &MeasureArgs) -> OpResult {
             if objs.is_empty() {
                 return Ok(Reply::text("No visible objects."));
             }
+            if a.offset >= objs.len() {
+                return Err(invalid(format!(
+                    "offset {} is past the last of {} object(s)",
+                    a.offset,
+                    objs.len()
+                )));
+            }
             // One line per object, up to limit (default 200) and the reply budget.
             let mut budget = Budget::new(REPLY_BYTES);
             let mut lines = Vec::new();
