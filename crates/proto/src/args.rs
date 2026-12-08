@@ -136,8 +136,10 @@ pub struct ExecArgs {
     /// Short name for the undo step, shown in Blender's undo history.
     #[serde(default)]
     pub label: Option<String>,
-    /// Set when the script only inspects: skips the undo step and the diff.
-    /// It does not limit the script, so a read-only server refuses exec anyway.
+    /// Set when the script only inspects (use it for every query): skips the
+    /// undo step and the diff, and leaves the file unmarked. A read-write
+    /// call marks the file changed even when no change is detected. It does
+    /// not limit the script, so a read-only server refuses exec anyway.
     #[serde(default)]
     pub read_only: bool,
     /// Seconds before the script is interrupted (default 300, 0 = no limit).
@@ -169,7 +171,9 @@ pub struct SceneArgs {
     /// Only selected objects.
     #[serde(default)]
     pub selected: bool,
-    /// Maximum objects listed (default 100).
+    /// Maximum objects listed (default 100; a long reply also stops near
+    /// 100 KB and names the next offset; a row bigger than that alone is
+    /// left out with a note).
     #[serde(default)]
     pub limit: Option<usize>,
     /// Objects to skip, for paging.
@@ -2000,6 +2004,13 @@ pub struct MeasureArgs {
     /// For check heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// For bounds: most objects listed (default 200; a long reply also
+    /// stops near 100 KB).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For bounds: objects to skip, for paging.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 impl MeasureArgs {
@@ -2508,5 +2519,19 @@ mod tests {
         assert!(!render(RenderAction::Image).mutates());
         assert!(render(RenderAction::Run).mutates());
         assert!(render(RenderAction::Start).mutates());
+    }
+    #[test]
+    fn bounds_pagination_is_optional_and_read_only() {
+        let old: MeasureArgs =
+            serde_json::from_value(serde_json::json!({"action": "bounds"})).unwrap();
+        assert_eq!(old.limit, None);
+        assert_eq!(old.offset, 0);
+        let paged: MeasureArgs = serde_json::from_value(serde_json::json!({
+            "action": "bounds", "limit": 17, "offset": 200
+        }))
+        .unwrap();
+        assert_eq!(paged.limit, Some(17));
+        assert_eq!(paged.offset, 200);
+        assert!(!Op::Measure(paged).mutates());
     }
 }

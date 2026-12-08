@@ -10,6 +10,13 @@
 
 - The server keeps a connection to every instance it launched or addressed. A headless instance used to exit 2 s after another one became active; it now runs until `session action=close` or until the server stops.
 
+### Performance
+
+- Heavy-scene collection lookups build one object-to-collections map per call, including scene master collections, instead of scanning all collections for every object.
+- `scene` listings and `measure action=bounds` stop near a 100 KB row budget and report the next offset. Bounds accepts `limit` and `offset`; oversized scene rows become short omission records so pagination advances.
+- File dependencies and scene audits deduplicate filesystem checks, run them in parallel with the Python GIL released, and report their elapsed time.
+- Datablock inspection iterates only the displayed RNA collection items. Read-write `exec` calls with no detected change explain that the file is still marked changed and recommend `read_only=true` for queries.
+
 ## 0.5.0
 
 ### Breaking

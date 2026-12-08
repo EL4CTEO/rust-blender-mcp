@@ -2,6 +2,7 @@ pub mod animate;
 pub mod asset;
 pub mod bake;
 pub mod batch;
+pub mod budget;
 pub mod camera_path;
 pub mod check;
 pub mod curve_spec;
@@ -33,6 +34,7 @@ pub mod scene;
 pub mod scene_inventory;
 pub mod set;
 pub mod stage;
+pub mod stat;
 pub mod util;
 pub mod uv;
 
