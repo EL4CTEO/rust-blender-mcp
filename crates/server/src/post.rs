@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const WORKER: &str = include_str!("post_worker.py");
+/// A .cube table is text; 128 MiB is a 128-point 3D LUT with room to spare.
+const MAX_LUT_BYTES: u64 = 128 << 20;
+/// A post-processing Blender that runs longer than this is hung.
+const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const FORMATS: [&str; 3] = ["exr", "png", "jpg"];
 const GLARES: [&str; 5] = ["fog_glow", "streaks", "bloom", "ghosts", "simple_star"];
 const PREFILTERS: [&str; 3] = ["none", "fast", "accurate"];
@@ -184,9 +188,22 @@ pub fn options(a: &RenderArgs) -> anyhow::Result<Options> {
     let lut = match &a.lut {
         Some(p) => {
             let path = absolute(Path::new(p))?;
-            let text = std::fs::read_to_string(&path)
+            let len = std::fs::metadata(&path)
+                .with_context(|| format!("reading the LUT {}", path.display()))?
+                .len();
+            ensure!(
+                len <= MAX_LUT_BYTES,
+                "the LUT {} is {} MiB: over the {} MiB limit",
+                path.display(),
+                len >> 20,
+                MAX_LUT_BYTES >> 20
+            );
+            let bytes = std::fs::read(&path)
                 .with_context(|| format!("reading the LUT {}", path.display()))?;
-            let lut = Lut::parse(&text).with_context(|| format!("LUT {}", path.display()))?;
+            // Tools write titles in any encoding and some start with a BOM.
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let lut = Lut::parse(text).with_context(|| format!("LUT {}", path.display()))?;
             Some((path, lut))
         }
         None => None,
@@ -379,15 +396,16 @@ pub fn plan(o: &Options, inputs: &[(PathBuf, bool)]) -> anyhow::Result<(Vec<Item
         !items.is_empty(),
         "every file matched is a result of this call"
     );
-    let mut owners: std::collections::HashMap<&PathBuf, &Path> = Default::default();
+    let inputs: HashSet<(PathBuf, String)> = items.iter().map(|i| identity(&i.input)).collect();
+    let mut owners: std::collections::HashMap<(PathBuf, String), &Path> = Default::default();
     for it in &items {
         for out in &it.outputs {
             ensure!(
-                out.path != it.input && !items.iter().any(|i| i.input == out.path),
+                !inputs.contains(&identity(&out.path)),
                 "{} would overwrite an input: use another suffix or output_dir",
                 out.path.display()
             );
-            if let Some(other) = owners.insert(&out.path, &it.input) {
+            if let Some(other) = owners.insert(identity(&out.path), &it.input) {
                 bail!(
                     "{} and {} would both write {}: process them separately or into another output_dir",
                     other.display(),
@@ -684,6 +702,31 @@ pub fn sha256_file(path: &Path) -> anyhow::Result<(u64, String)> {
 }
 
 /// A folder of worker scratch files, removed when the call ends.
+/// Where a path points, for telling that two spellings name one file: its
+/// folder with `.` and `..` resolved (through the disk when the folder
+/// exists) and its name in lower case, since most disks ignore case.
+fn identity(path: &Path) -> (PathBuf, String) {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for part in dir.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    });
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    (dir, name)
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -818,25 +861,43 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
         "effects": opts.effects,
         "items": cfg_items,
     });
-    let script = format!(
-        "import json\nCFG = json.loads({})\n{WORKER}",
-        serde_json::to_string(&cfg.to_string())?
-    );
-    let output = tokio::process::Command::new(blender)
+    // The script and its configuration go through files: a long list of
+    // inputs would not fit on a Windows command line.
+    let cfg_file = scratch.0.join("post_cfg.json");
+    let script_file = scratch.0.join("post_worker.py");
+    std::fs::write(&cfg_file, cfg.to_string())
+        .with_context(|| format!("writing {}", cfg_file.display()))?;
+    std::fs::write(
+        &script_file,
+        format!(
+            "import json, sys\nwith open(sys.argv[sys.argv.index('--') + 1], encoding='utf-8') as f:\n    CFG = json.load(f)\n{WORKER}"
+        ),
+    )
+    .with_context(|| format!("writing {}", script_file.display()))?;
+    let run = tokio::process::Command::new(blender)
         .args([
             "--background",
             "--factory-startup",
             "--python-exit-code",
             "1",
+            "--python",
         ])
-        .arg("--python-expr")
-        .arg(&script)
+        .arg(&script_file)
+        .arg("--")
+        .arg(&cfg_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
+        .output();
+    let output = tokio::time::timeout(WORKER_TIMEOUT, run)
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the post-processing Blender ran for over {} minutes and was stopped",
+                WORKER_TIMEOUT.as_secs() / 60
+            )
+        })?
         .with_context(|| format!("starting Blender {}", blender.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut records: Vec<Value> = stdout
@@ -1042,6 +1103,14 @@ fn finish_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_sees_through_dots_and_case() {
+        let a = identity(Path::new("/no/such/x/../Shot.PNG"));
+        assert_eq!(a, identity(Path::new("/no/such/shot.png")));
+        assert_ne!(a, identity(Path::new("/no/such/other.png")));
+        assert_ne!(a, identity(Path::new("/no/other/shot.png")));
+    }
 
     fn args(v: Value) -> RenderArgs {
         let mut v = v;

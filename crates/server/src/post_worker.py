@@ -4,6 +4,11 @@
 # denoise and the effects; numpy does the vignette and the exposure variants;
 # Blender's colour management writes the display images.
 import bpy, math, os, json, traceback
+
+if bpy.app.version < (5, 0, 0):
+    raise RuntimeError(
+        "render action=post needs Blender 5.0 or newer (this is %s)" % bpy.app.version_string
+    )
 import numpy as np
 import OpenImageIO as oiio
 
@@ -172,6 +177,8 @@ def vignette(px, amount, roundness):
 
 def write_exr(px, path):
     h, w, c = px.shape
+    # Half floats top out at 65504: beyond it they become inf.
+    px = np.clip(px, -65504.0, 65504.0)
     spec = oiio.ImageSpec(w, h, c, oiio.HALF)
     spec.channelnames = ("R", "G", "B", "A")
     spec.attribute("compression", "zip")
