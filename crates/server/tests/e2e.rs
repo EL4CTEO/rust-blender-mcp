@@ -6225,7 +6225,9 @@ fn instance_argument_routes_a_call_whatever_is_active() {
     let tools = mcp.request("tools/list", json!({}));
     for tool in tools["result"]["tools"].as_array().unwrap() {
         assert!(
-            tool["inputSchema"]["properties"]["instance"].is_object(),
+            tool["inputSchema"]["properties"]["instance"]
+                .to_string()
+                .contains("integer"),
             "{} has no instance argument",
             tool["name"]
         );
@@ -6251,7 +6253,8 @@ fn instance_argument_routes_a_call_whatever_is_active() {
         "{}",
         step.text
     );
-    assert!(mcp.ok("scene", json!({})).text.contains("Cube"));
+    let untouched = mcp.ok("scene", json!({"instance": second}));
+    assert!(untouched.text.contains("Cube"), "{}", untouched.text);
 
     // A render job belongs to the instance it was started from.
     let job = mcp.ok(

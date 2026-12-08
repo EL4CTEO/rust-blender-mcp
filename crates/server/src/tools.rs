@@ -202,6 +202,19 @@ impl BlenderServer {
     }
 
     /// Like call, forwarding progress events from Blender to the sender.
+    /// The reply when no Blender can be reached, with what to do about it.
+    fn no_blender(&self, e: anyhow::Error) -> CallToolResult {
+        error_result(if self.sessions.cfg.remote.is_some() {
+            format!(
+                "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
+            )
+        } else {
+            format!(
+                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+            )
+        })
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "the error is the finished tool result, returned as it is"
@@ -211,17 +224,11 @@ impl BlenderServer {
         op: Op,
         progress: Option<Progress>,
     ) -> Result<Reply, CallToolResult> {
-        let client = self.sessions.client().await.map_err(|e| {
-            error_result(if self.sessions.cfg.remote.is_some() {
-                format!(
-                    "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
-                )
-            } else {
-                format!(
-                    "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
-                )
-            })
-        })?;
+        let client = self
+            .sessions
+            .client()
+            .await
+            .map_err(|e| self.no_blender(e))?;
         match client.call(op, progress).await {
             Ok(reply) => Ok(reply),
             Err(CallError::Failed(f)) => Err(error_result(match f.kind {
@@ -388,9 +395,11 @@ impl BlenderServer {
                     return Ok(error_result(format!("Invalid arguments: {e}")));
                 }
                 let mut args = args;
+                // One Blender plans, checkpoints and owns the job, whatever
+                // becomes active meanwhile.
                 let instance = match self.sessions.client().await {
                     Ok(client) => client.info.pid,
-                    Err(e) => return Ok(error_result(format!("{e:#}"))),
+                    Err(e) => return Ok(self.no_blender(e)),
                 };
                 let id = RenderJobs::next_id();
                 if args.output.is_none() {
@@ -405,7 +414,8 @@ impl BlenderServer {
                     }
                 }
                 // The editing Blender checks every argument and lists the cells.
-                let mut plan = match self.call(Op::Render(args.clone())).await {
+                let planned = routed(Some(instance), self.call(Op::Render(args.clone()))).await;
+                let mut plan = match planned {
                     Ok(reply) => reply.data.unwrap_or_default(),
                     Err(e) => return Ok(e),
                 };
@@ -431,14 +441,12 @@ impl BlenderServer {
                         .unwrap_or(0)
                 ));
                 let ckpt_s = ckpt.to_string_lossy().replace('\\', "/");
-                if let Err(e) = self
-                    .call(Op::File(FileArgs {
-                        action: FileAction::SaveCopy,
-                        path: Some(ckpt_s),
-                        ..Default::default()
-                    }))
-                    .await
-                {
+                let save = Op::File(FileArgs {
+                    action: FileAction::SaveCopy,
+                    path: Some(ckpt_s),
+                    ..Default::default()
+                });
+                if let Err(e) = routed(Some(instance), self.call(save)).await {
                     let _ = std::fs::remove_file(&ckpt);
                     return Ok(e);
                 }
@@ -452,7 +460,8 @@ impl BlenderServer {
                 }
                 plan["warnings"] = json!(warnings);
                 match self.jobs.start(
-                    id.clone(),
+                    id,
+                    Some(instance),
                     self.sessions.cfg.blender.as_deref(),
                     self.sessions.cfg.factory_startup,
                     ckpt,
@@ -460,7 +469,6 @@ impl BlenderServer {
                     &plan,
                 ) {
                     Ok(data) => {
-                        self.jobs.claim(&id, instance);
                         let cells = data["cells"].as_array().map_or(0, |c| c.len());
                         let mut text = format!(
                             "Started background render job {} with {cells} cell(s) -> {}. Poll with render(action='status', job_id='{}').",

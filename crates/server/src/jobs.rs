@@ -498,9 +498,11 @@ impl RenderJobs {
 
     /// Starts a worker on `checkpoint`. `args` has its output resolved and
     /// `plan` is what the editing Blender planned (cells and outputs).
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
         id: String,
+        instance: Option<u32>,
         blender_explicit: Option<&Path>,
         factory_startup: bool,
         checkpoint: PathBuf,
@@ -571,7 +573,7 @@ impl RenderJobs {
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let rec = JobRecord {
             id: id.clone(),
-            instance: None,
+            instance,
             state: JobState::Running,
             frames: a.frames,
             message: None,
@@ -706,13 +708,6 @@ impl RenderJobs {
     }
 
     /// `instance` is the one the call names: it sees only its own jobs.
-    /// Records the Blender whose scene a job renders.
-    pub fn claim(&self, job_id: &str, instance: u32) {
-        if let Some(job) = self.jobs.lock().unwrap().get_mut(job_id) {
-            job.instance = Some(instance);
-        }
-    }
-
     pub fn status(
         &self,
         job_id: Option<&str>,

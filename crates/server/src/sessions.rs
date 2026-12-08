@@ -325,30 +325,39 @@ impl Sessions {
         }
     }
 
-    /// Holds a connection, and lets go of the ones Blender has closed.
-    async fn keep(&self, client: &Arc<Client>) {
+    /// The one connection to a local instance, made on first use. Every path
+    /// takes it from here, and the lock is held across the connect, so an
+    /// instance never has two and its calls arrive in the order they were made.
+    async fn held(&self, info: InstanceFile) -> anyhow::Result<Arc<Client>> {
         let mut kept = self.kept.lock().await;
         kept.retain(|_, c| !c.is_closed());
-        kept.insert(client.info.pid, client.clone());
+        if let Some(client) = kept.get(&info.pid) {
+            return Ok(client.clone());
+        }
+        let pid = info.pid;
+        // Bounded: the other instances wait on this lock meanwhile.
+        let client = tokio::time::timeout(Duration::from_secs(10), self.connect(info))
+            .await
+            .with_context(|| {
+                format!("Blender pid {pid} did not accept a connection within 10 s")
+            })??;
+        kept.insert(pid, client.clone());
+        Ok(client)
     }
 
     /// The connection to one instance, leaving the active one as it is.
     async fn instance(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
         self.check_pid(pid)?;
         self.check_local("address an instance by pid")?;
-        // Held across the connect: one instance gets one connection, so its
-        // calls arrive in the order they were made.
-        let mut kept = self.kept.lock().await;
-        if let Some(client) = kept.get(&pid).filter(|c| !c.is_closed()) {
-            return Ok(client.clone());
+        let known = self.kept.lock().await.get(&pid).cloned();
+        if let Some(client) = known.filter(|c| !c.is_closed()) {
+            return Ok(client);
         }
         let info = discover()
             .into_iter()
             .find(|i| i.pid == pid)
             .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
-        let client = self.connect(info).await?;
-        kept.insert(pid, client.clone());
-        Ok(client)
+        self.held(info).await
     }
 
     async fn connect(&self, info: InstanceFile) -> anyhow::Result<Arc<Client>> {
@@ -402,9 +411,8 @@ impl Sessions {
             if self.cfg.pid.is_some_and(|p| p != info.pid) {
                 continue;
             }
-            match self.connect(info.clone()).await {
+            match self.held(info.clone()).await {
                 Ok(c) => {
-                    self.keep(&c).await;
                     *active = Some(c.clone());
                     return Ok(c);
                 }
@@ -599,8 +607,7 @@ impl Sessions {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let client = self.connect(info).await?;
-        self.keep(&client).await;
+        let client = self.held(info).await?;
         // Headless instances are this server's to clean up; an interactive
         // one is the user's and outlives it.
         if headless {
