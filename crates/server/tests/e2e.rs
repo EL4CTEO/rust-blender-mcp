@@ -6259,7 +6259,7 @@ tuple(round(c, 4) for c in m.node_tree.nodes['Principled BSDF'].inputs['Base Col
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
         let [r, g, b] = img.get_pixel(img.width() / 2, img.height() / 2).0;
         assert!(
-            r > 60 && r > 3 * g && r > 3 * b,
+            r > 60 && u32::from(r) > 3 * u32::from(g) && u32::from(r) > 3 * u32::from(b),
             "{shading}: the cube shows its red Base Color, got {:?}",
             [r, g, b]
         );
