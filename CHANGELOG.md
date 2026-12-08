@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.5
 
 ### New
 
@@ -10,6 +10,14 @@
 ### Changed
 
 - The server keeps a connection to every instance it launched or addressed. A headless instance used to exit 2 s after another one became active; it now runs until `session action=close` or until the server stops.
+
+### Fixed
+
+- `look` with `shading=material` or `solid` shows an unlinked Principled Base Color instead of the default grey (Workbench reads the viewport colour); materials whose colour comes from other nodes are named in the reply.
+- `mesh_edit op=decimate` with `preserve_normals=true` carries custom split normals over (Data Transfer from an unmodified copy); without it the reply says they were not kept.
+- `measure action=check profile=game` reports collapsed UVs as info, not a warning, when no material on the object samples an image texture.
+- `measure action=section` pairs the crossings of a concave face along the cut line instead of around the face, so it no longer returns segments through empty space.
+- `measure action=bounds` with an `offset` past the last object is an error, and `scene` leaves `next_offset` out at the end of a listing.
 
 ### Performance
 
