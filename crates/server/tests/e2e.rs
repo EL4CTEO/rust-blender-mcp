@@ -7038,3 +7038,259 @@ fn collection_map_matches_users_collection_across_scenes_and_libraries() {
     let _ = std::fs::remove_dir_all(&dir);
     mcp.ok("session", json!({"action": "close"}));
 }
+
+/// Pixel [r, g, b] of a 16-bit PNG, scaled to 0..1.
+fn rgb16(img: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>, x: u32, y: u32) -> [f64; 3] {
+    let p = img.get_pixel(x, y).0;
+    [0, 1, 2].map(|c| f64::from(p[c]) / 65535.0)
+}
+
+/// Mean [r, g, b] of a square of 16-bit PNG pixels around (x, y).
+fn mean16(
+    img: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>,
+    x: u32,
+    y: u32,
+    r: u32,
+) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    let mut n = 0.0;
+    for yy in y.saturating_sub(r)..(y + r + 1).min(img.height()) {
+        for xx in x.saturating_sub(r)..(x + r + 1).min(img.width()) {
+            let p = rgb16(img, xx, yy);
+            for c in 0..3 {
+                sum[c] += p[c];
+            }
+            n += 1.0;
+        }
+    }
+    sum.map(|s| s / n)
+}
+
+fn sha256_hex(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_post_denoise_look_lut_vignette_and_exposures() {
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_post_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // A tiny, very noisy Cycles render with the denoising passes, as a multilayer EXR.
+    mcp.ok(
+        "exec",
+        json!({"code": "s = C.scene\ns.render.engine = 'CYCLES'\ns.cycles.device = 'CPU'\ns.cycles.samples = 4\ns.cycles.use_denoising = False\ns.cycles.use_adaptive_sampling = False\ns.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage = 160, 120, 100\ns.view_layers[0].cycles.denoising_store_passes = True\nbpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, -1))\nD.objects['Light'].data.energy = 2000\nst = s.render.image_settings\nst.media_type = 'MULTI_LAYER_IMAGE'\nst.file_format = 'OPEN_EXR_MULTILAYER'\nst.color_depth = '32'"}),
+    );
+    let noisy = dir.join("noisy.exr");
+    mcp.ok("render", json!({"output": noisy, "preview_size": 0}));
+    assert!(noisy.is_file());
+
+    // Settings meant for post are refused elsewhere instead of being ignored.
+    let stray = mcp.call("render", json!({"action": "settings", "lut": "x.cube"}));
+    assert!(
+        stray.error && stray.text.contains("lut only apply to action=post"),
+        "{}",
+        stray.text
+    );
+
+    // Denoise a glob of files with the guides found in the multilayer EXR.
+    let pattern = dir.join("*.exr");
+    let den = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [pattern], "denoise": true, "sheet": true, "preview_size": 256}),
+    );
+    assert_eq!(den.images, 1, "{}", den.text);
+    let file = &den.data["files"][0];
+    assert_eq!(file["size"], json!([160, 120]), "{}", den.text);
+    assert_eq!(file["albedo"], "Denoising Albedo", "{}", den.text);
+    assert_eq!(file["normal"], "Denoising Normal", "{}", den.text);
+    assert!(
+        file["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "Denoising Albedo")
+    );
+    let out = &file["outputs"][0];
+    let denoised = dir.join("noisy_post.exr");
+    assert_eq!(
+        std::path::Path::new(out["path"].as_str().unwrap()),
+        denoised
+    );
+    assert_eq!(out["format"], "exr");
+    assert_eq!(
+        out["size_bytes"],
+        std::fs::metadata(&denoised).unwrap().len()
+    );
+    assert_eq!(out["sha256"].as_str().unwrap(), sha256_hex(&denoised));
+    let (before, after) = (
+        file["stats"]["noise"].as_f64().unwrap(),
+        out["stats"]["noise"].as_f64().unwrap(),
+    );
+    assert!(
+        before > 0.02 && after < before / 3.0,
+        "noise {before} -> {after}"
+    );
+    let sheet = std::path::PathBuf::from(den.data["sheet"].as_str().unwrap());
+    assert_eq!(sheet, dir.join("contact_sheet_post.jpg"));
+    assert!(std::fs::read(&sheet).unwrap().starts_with(&[0xFF, 0xD8]));
+
+    // A second run over the same glob leaves the first run's result alone.
+    let again = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [pattern], "denoise": true, "prefilter": "fast"}),
+    );
+    assert_eq!(again.data["skipped"], json!([denoised]), "{}", again.text);
+    assert_eq!(again.data["files"].as_array().unwrap().len(), 1);
+
+    // A missing pass fails that file and names the passes there are.
+    let bad = mcp.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "denoise": true, "albedo": "Nope", "suffix": "_bad"}),
+    );
+    assert!(
+        bad.error && bad.text.contains("no pass 'Nope'") && bad.text.contains("Denoising Albedo"),
+        "{}",
+        bad.text
+    );
+    assert!(!dir.join("noisy_bad.exr").exists());
+    // Display settings make no sense for scene-linear output.
+    let exr_look = mcp.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "file_format": "exr", "look": "Punchy"}),
+    );
+    assert!(
+        exr_look.error && exr_look.text.contains("png or jpeg"),
+        "{}",
+        exr_look.text
+    );
+
+    // A look with effects, then the same with a LUT (halves blue) and a vignette.
+    let lut = dir.join("half_blue.cube");
+    let mut cube = String::from("TITLE \"half blue\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                cube.push_str(&format!("{r} {g} {}\n", f64::from(b) * 0.5));
+            }
+        }
+    }
+    std::fs::write(&lut, cube).unwrap();
+    let effects = json!({"glare": "fog_glow", "threshold": 0.8, "strength": 0.3, "dispersion": 0.05, "sharpen": 0.1});
+    let plain = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [denoised], "view_transform": "AgX", "look": "Punchy",
+               "effects": effects, "suffix": "_look"}),
+    );
+    assert_eq!(
+        plain.data["files"][0]["view"]["look"], "AgX - Punchy",
+        "{}",
+        plain.text
+    );
+    let mut graded_fx = effects.clone();
+    graded_fx["vignette"] = json!(0.6);
+    graded_fx["roundness"] = json!(0.0);
+    let graded = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [denoised], "view_transform": "AgX", "look": "Punchy",
+               "effects": graded_fx, "lut": lut, "suffix": "_graded"}),
+    );
+    let graded_out = &graded.data["files"][0]["outputs"][0];
+    let graded_png = dir.join("noisy_post_graded.png");
+    assert_eq!(graded_out["format"], "png", "{}", graded.text);
+    // The hash is of the file after the LUT.
+    assert_eq!(
+        graded_out["sha256"].as_str().unwrap(),
+        sha256_hex(&graded_png)
+    );
+    let a = image::open(dir.join("noisy_post_look.png")).unwrap();
+    let b = image::open(&graded_png).unwrap();
+    assert_eq!(a.color(), image::ColorType::Rgba16);
+    assert_eq!((b.width(), b.height()), (160, 120));
+    let (a, b) = (a.to_rgba16(), b.to_rgba16());
+    // The centre keeps red and green and loses half its blue ...
+    let (ca, cb) = (mean16(&a, 80, 60, 3), mean16(&b, 80, 60, 3));
+    assert!(
+        (ca[0] - cb[0]).abs() < 0.01 && (ca[1] - cb[1]).abs() < 0.01,
+        "{ca:?} {cb:?}"
+    );
+    assert!((cb[2] - ca[2] * 0.5).abs() < 0.01, "{ca:?} {cb:?}");
+    // ... and the corners go darker.
+    for (x, y) in [(2, 2), (157, 2), (2, 117), (157, 117)] {
+        let (pa, pb) = (mean16(&a, x, y, 2), mean16(&b, x, y, 2));
+        assert!(pb[1] < pa[1] * 0.8, "corner {x},{y}: {pa:?} -> {pb:?}");
+    }
+
+    // Three exposures from one EXR: scene-linear files, each twice as bright.
+    let exp = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [noisy], "exposures": [-1, 0, 1], "suffix": "_x"}),
+    );
+    let outs = exp.data["files"][0]["outputs"].as_array().unwrap();
+    let names: Vec<&str> = outs
+        .iter()
+        .map(|o| {
+            std::path::Path::new(o["path"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["noisy_x_ev-1.exr", "noisy_x_ev+0.exr", "noisy_x_ev+1.exr"]
+    );
+    let means: Vec<f64> = outs
+        .iter()
+        .map(|o| o["stats"]["mean"].as_f64().unwrap())
+        .collect();
+    let input_mean = exp.data["files"][0]["stats"]["mean"].as_f64().unwrap();
+    assert!(
+        (means[1] - input_mean).abs() < input_mean * 0.01,
+        "{means:?} vs {input_mean}"
+    );
+    assert!(
+        (means[0] * 2.0 - means[1]).abs() < means[1] * 0.01,
+        "{means:?}"
+    );
+    assert!(
+        (means[2] - means[1] * 2.0).abs() < means[1] * 0.02,
+        "{means:?}"
+    );
+    for o in outs {
+        let p = std::path::Path::new(o["path"].as_str().unwrap());
+        assert_eq!(o["size_bytes"], std::fs::metadata(p).unwrap().len());
+        assert_eq!(o["sha256"].as_str().unwrap(), sha256_hex(p));
+    }
+    // The noisy input and nothing else was ever overwritten or left half written.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("bmcp-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Read-only servers refuse to write.
+    let mut ro = Mcp::start_with(&["--read-only"]);
+    let denied = ro.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "denoise": true}),
+    );
+    assert!(
+        denied.error && denied.text.contains("read-only"),
+        "{}",
+        denied.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
