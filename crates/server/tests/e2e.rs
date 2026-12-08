@@ -6185,3 +6185,572 @@ len(D.objects)"}),
     strict.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A synthetic heavy scene: 25,000 objects sharing one triangle, spread over
+/// 150 collections nested 15 deep, some in two collections, some in the scene
+/// collection, some also in a collection outside the scene.
+const HEAVY_SCENE: &str = r#"
+sc = C.scene
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+me = D.meshes.new('HeavyTri')
+me.from_pydata([(0, 0, 0), (0.1, 0, 0), (0, 0.1, 0)], [], [(0, 1, 2)])
+cols = []
+for t in range(10):
+    parent = sc.collection
+    for d in range(15):
+        c = D.collections.new(f'HC{t:02d}_{d:02d}')
+        parent.children.link(c)
+        parent = c
+        cols.append(c)
+outside = D.collections.new('HOutside')
+n = len(cols)
+for i in range(25000):
+    o = D.objects.new(f'H{i:05d}', me)
+    o.location = (i % 160 * 0.2, i // 160 * 0.2, 0)
+    cols[i % n].objects.link(o)
+    if i % 7 == 0:
+        cols[(i % n + 1 + i % 5) % n].objects.link(o)
+    if i % 11 == 0:
+        sc.collection.objects.link(o)
+    if i % 97 == 0:
+        outside.objects.link(o)
+(len(sc.objects), len(D.collections))
+"#;
+
+/// "name -> collections" of every object, built in Python from the
+/// collections' own object lists (bpy.data order, then scene collections),
+/// and the true users_collection of every 50th object.
+const HEAVY_REFERENCE: &str = r#"
+held = {}
+for c in list(D.collections) + [s.collection for s in D.scenes]:
+    for o in c.objects:
+        held.setdefault(o.name, []).append(c.name)
+truth = {o.name: [c.name for c in o.users_collection] for o in sorted(C.scene.objects, key=lambda o: o.name)[::50]}
+'\n'.join(f'{k}={"|".join(v)}' for k, v in held.items()) + '\n#\n' + '\n'.join(f'{k}={"|".join(v)}' for k, v in truth.items())
+"#;
+
+fn name_lists(block: &str) -> std::collections::HashMap<String, Vec<String>> {
+    block
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.split('|').map(String::from).collect()))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn heavy_scene_reads_are_fast_and_bounded() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let began = Instant::now();
+    let built = mcp.ok("exec", json!({"code": HEAVY_SCENE, "read_only": true}));
+    assert!(built.text.contains("(25000, 151)"), "{}", built.text);
+    eprintln!(
+        "heavy scene built in {:.2} s",
+        began.elapsed().as_secs_f64()
+    );
+
+    // Every column, no practical limit: the reply stops at the byte budget.
+    let all = [
+        "loc", "rot", "scale", "dims", "geo", "mats", "mods", "parent", "coll", "vis", "data",
+        "anim", "matrix", "props", "light", "cam", "tris", "inst",
+    ];
+    let began = Instant::now();
+    let page = mcp.ok("scene", json!({"fields": all, "limit": 1_000_000}));
+    let secs = began.elapsed().as_secs_f64();
+    let bytes = page.text.len() + page.data.to_string().len();
+    eprintln!("scene, every field, no limit: {secs:.2} s, {bytes} bytes");
+    assert!(secs < 5.0, "scene took {secs:.2} s");
+    assert!(bytes < 115_000, "scene replied {bytes} bytes");
+    let shown = page.data["objects"].as_array().map_or(0, Vec::len);
+    assert!(shown > 10, "{}", page.text);
+    assert!(
+        page.text.contains(&format!("objects 1-{shown} of 25000:"))
+            && page.text.contains(&format!(
+                "{} more: {shown} of 25000 shown (the reply reached its 100 KB limit); next offset={shown}",
+                25000 - shown
+            )),
+        "{}",
+        &page.text[page.text.len().saturating_sub(400)..]
+    );
+    assert_eq!(page.data["total"], 25000);
+    assert_eq!(page.data["next_offset"], shown);
+    // A smaller limit still wins.
+    let small = mcp.ok("scene", json!({"fields": all, "limit": 5}));
+    assert!(
+        small.text.contains("objects 1-5 of 25000:")
+            && small
+                .text
+                .contains("24995 more: 5 of 25000 shown; next offset=5"),
+        "{}",
+        small.text
+    );
+
+    // Every row's collections, paged by next offset, match the reference.
+    let reference = mcp.ok(
+        "exec",
+        json!({"code": HEAVY_REFERENCE, "read_only": true, "max_output": 4_000_000}),
+    );
+    let body = reference
+        .text
+        .trim_start_matches("=> ")
+        .trim_matches(|c| c == '\'' || c == '\n');
+    let body = body.replace("\\n", "\n");
+    let (held, truth) = body.split_once("\n#\n").expect("reference has two parts");
+    let (held, truth) = (name_lists(held), name_lists(truth));
+    assert!(
+        truth.len() == 500 && held.len() == 25000,
+        "{} {}",
+        truth.len(),
+        held.len()
+    );
+    for (name, colls) in &truth {
+        assert_eq!(
+            &held[name], colls,
+            "the reference map differs from users_collection"
+        );
+    }
+    let mut rows = std::collections::HashMap::new();
+    let mut offset = 0;
+    let mut pages = 0;
+    let began = Instant::now();
+    loop {
+        let page = mcp.ok(
+            "scene",
+            json!({"fields": ["coll"], "limit": 1_000_000, "offset": offset}),
+        );
+        pages += 1;
+        for line in page.text.lines() {
+            if let Some((name, rest)) = line.split_once("  MESH  in [") {
+                let colls = rest.trim_end_matches(']');
+                rows.insert(
+                    name.to_string(),
+                    colls.split(", ").map(String::from).collect::<Vec<_>>(),
+                );
+            }
+        }
+        match page.text.split_once("next offset=") {
+            Some((_, n)) => offset = n.trim().parse().expect("next offset is a number"),
+            None => break,
+        }
+        assert!(pages < 100, "paging does not end");
+    }
+    eprintln!(
+        "scene coll column, every row in {pages} pages: {:.2} s",
+        began.elapsed().as_secs_f64()
+    );
+    let odd: Vec<_> = rows.keys().filter(|k| !held.contains_key(*k)).collect();
+    assert!(odd.is_empty(), "rows not in the reference: {odd:?}");
+    assert_eq!(rows.len(), 25000);
+    for (name, colls) in &held {
+        assert_eq!(rows.get(name), Some(colls), "collections of {name:?}");
+    }
+
+    // measure bounds of every visible object: budgeted and paged too.
+    let began = Instant::now();
+    let b = mcp.ok("measure", json!({"action": "bounds", "limit": 1_000_000}));
+    eprintln!(
+        "measure bounds, no object list: {:.2} s, {} bytes",
+        began.elapsed().as_secs_f64(),
+        b.text.len()
+    );
+    assert!(b.text.len() < 105_000, "{}", b.text.len());
+    let next: usize = b
+        .text
+        .split_once("(the reply reached its 100 KB limit); next offset=")
+        .and_then(|(_, n)| n.lines().next()?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no next offset: {}", &b.text[b.text.len() - 400..]));
+    assert!(
+        b.text.contains("all 25000: min"),
+        "{}",
+        &b.text[b.text.len() - 400..]
+    );
+    let b2 = mcp.ok(
+        "measure",
+        json!({"action": "bounds", "offset": next, "limit": 2}),
+    );
+    assert!(
+        b2.text
+            .contains(&format!("2 of 25000 shown; next offset={}", next + 2)),
+        "{}",
+        b2.text
+    );
+
+    // File checks: distinct paths once each, off the main thread, timed.
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_heavy_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let present = dir.join("present.png");
+    std::fs::write(&present, b"not really a png").unwrap();
+    let missing = dir.join("missing.png");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(
+            "for n, p in (('ImgA', {present:?}), ('ImgB', {present:?}), ('ImgC', {missing:?})):\n    i = D.images.new(n, 1, 1)\n    i.source = 'FILE'\n    i.filepath = p\n"
+        )}),
+    );
+    let deps = mcp.ok("file", json!({"action": "deps"}));
+    assert!(
+        deps.text
+            .starts_with("Dependencies: 1 missing, 0 packed, 2 ok external (2 files checked in "),
+        "{}",
+        deps.text
+    );
+    let audit = mcp.ok("measure", json!({"action": "check", "profile": "scene"}));
+    assert!(
+        audit.text.contains("2 files checked in ") && audit.text.contains("missing image 'ImgC'"),
+        "{}",
+        audit.text
+    );
+
+    // A read-write exec that changes nothing says the file is marked changed.
+    let rw = mcp.ok("exec", json!({"code": "1 + 1"}));
+    assert!(
+        rw.text.contains(
+            "changes: none detected (file marked as changed; use read_only=true for queries)"
+        ),
+        "{}",
+        rw.text
+    );
+
+    // inspect of a mesh datablock with a million vertices reads only what it shows.
+    mcp.ok(
+        "exec",
+        json!({"code": "bpy.ops.mesh.primitive_grid_add(x_subdivisions=1000, y_subdivisions=1000, size=10)\nD.objects['Grid'].data.name = 'BigGrid'"}),
+    );
+    let began = Instant::now();
+    let big = mcp.ok("inspect", json!({"target": "mesh:BigGrid"}));
+    let secs = began.elapsed().as_secs_f64();
+    eprintln!("inspect of a 1M-vertex mesh datablock: {secs:.2} s");
+    assert!(
+        big.text.contains("vertices: [1002001]") && big.text.contains("loops: [4000000]"),
+        "{}",
+        big.text
+    );
+    assert!(secs < 2.0, "inspect took {secs:.2} s");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Objects whose custom properties alone outweigh a whole reply.
+const HUGE_PROPS: &str = r#"
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+me = D.meshes.new('PropTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+for name in ('A_Small', 'B_Big', 'C_Dict', 'D_Small'):
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+D.objects['A_Small']['note'] = 'first'
+D.objects['B_Big']['blob'] = 'x' * 300000
+D.objects['C_Dict']['meta'] = {f'k{i:05d}': i for i in range(20000)}
+D.objects['D_Small']['note'] = 'last'
+len(C.scene.objects)
+"#;
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn scene_rows_too_big_for_one_reply_are_left_out() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let built = mcp.ok("exec", json!({"code": HUGE_PROPS}));
+    assert!(built.text.contains("4"), "{}", built.text);
+
+    // Two rows of 300 KB and more: each comes back as a short record, and
+    // the page stays under the budget and still reaches the last row.
+    let page = mcp.ok("scene", json!({"fields": ["props"]}));
+    let bytes = page.text.len() + page.data.to_string().len();
+    assert!(bytes < 110_000, "scene replied {bytes} bytes");
+    assert!(page.text.contains("objects 1-4 of 4:"), "{}", page.text);
+    assert!(!page.text.contains("next offset"), "{}", page.text);
+    for name in ["B_Big", "C_Dict"] {
+        let line = page
+            .text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row of {name}: {}", page.text));
+        assert!(
+            line.contains("(row left out: ")
+                && line.contains("over the 100 KB reply limit")
+                && line.contains(&format!("inspect target=\"object:{name}\"")),
+            "{line}"
+        );
+    }
+    let rows = page.data["objects"].as_array().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["A_Small", "B_Big", "C_Dict", "D_Small"]);
+    assert_eq!(rows[0]["props"], json!({"note": "first"}));
+    assert_eq!(rows[3]["props"], json!({"note": "last"}));
+    for row in &rows[1..3] {
+        assert!(row.get("props").is_none(), "{row}");
+        assert_eq!(row["type"], "MESH");
+        assert!(row["omitted_bytes"].as_u64().unwrap() > 100_000, "{row}");
+    }
+
+    // Paged onto the big row, a one-row page still moves on.
+    let one = mcp.ok(
+        "scene",
+        json!({"fields": ["props"], "offset": 1, "limit": 1}),
+    );
+    assert!(
+        one.text.contains("objects 2-2 of 4:")
+            && one.text.contains("B_Big  MESH  (row left out: ")
+            && one.text.contains("next offset=2"),
+        "{}",
+        one.text
+    );
+    assert_eq!(one.data["next_offset"], 2);
+    assert!(one.text.len() + one.data.to_string().len() < 2_000);
+
+    // The default columns are unaffected.
+    let plain = mcp.ok("scene", json!({}));
+    assert!(
+        plain.text.contains("objects 1-4 of 4:") && !plain.text.contains("left out"),
+        "{}",
+        plain.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// The library: collections "Dup" (objects LibObj and Twin) and "LibOnly"
+/// (LibSolo).
+const MAP_LIBRARY: &str = r#"
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+me = D.meshes.new('LibTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+for cname, onames in (('Dup', ('LibObj', 'Twin')), ('LibOnly', ('LibSolo',))):
+    c = D.collections.new(cname)
+    C.scene.collection.children.link(c)
+    for n in onames:
+        c.objects.link(D.objects.new(n, me))
+len(D.objects)
+"#;
+
+/// Links the library's collections into a fresh file next to a local "Dup"
+/// and a local "Twin" of the same names, an excluded nested collection and a
+/// second scene whose master collection shares objects with the first.
+const MAP_SCENE: &str = r#"
+sc = C.scene
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+with D.libraries.load(LIB, link=True) as (src, dst):
+    dst.collections = ['Dup', 'LibOnly']
+lib_dup, lib_only = dst.collections
+dup = D.collections.new('Dup')
+outer = D.collections.new('Outer')
+excl = D.collections.new('ExclChild')
+outer.children.link(excl)
+for c in (dup, outer, lib_dup, lib_only):
+    sc.collection.children.link(c)
+s2 = D.scenes.new('Second')
+s2.collection.children.link(dup)
+C.view_layer.layer_collection.children['Outer'].children['ExclChild'].exclude = True
+me = D.meshes.new('MapTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+def local(name, *colls):
+    o = D.objects.new(name, me)
+    for c in colls:
+        c.objects.link(o)
+    return o
+for name in ('Shared', 'Mover', 'Unlinker', 'Dupe'):
+    local(name, s2.collection, excl, dup, sc.collection)
+local('Twin', excl, s2.collection)
+local('OnlySecond', s2.collection)
+lib_obj = lib_dup.objects['LibObj']
+for c in (s2.collection, excl, dup):
+    c.objects.link(lib_obj)
+(dup.name, lib_dup.name, lib_dup.library is not None, len(sc.objects), len(D.objects))
+"#;
+
+/// Every object of the current scene, sorted like the scene listing: its
+/// name, true users_collection names and their name_full.
+const MAP_TRUTH: &str = r#"
+import json
+rows = [[o.name, o.name_full, [c.name for c in o.users_collection], [c.name_full for c in o.users_collection]]
+        for o in sorted(C.scene.objects, key=lambda o: o.name)]
+print(json.dumps(rows))
+"#;
+
+fn printed_json(out: &Outcome) -> Value {
+    let line = out
+        .text
+        .lines()
+        .find(|l| l.starts_with('[') || l.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON printed: {}", out.text));
+    serde_json::from_str(line).unwrap()
+}
+
+fn holders_of(truth: &Value, name_full: &str) -> Vec<String> {
+    truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[1] == name_full)
+        .map(|r| {
+            r[3].as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn collection_map_matches_users_collection_across_scenes_and_libraries() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_collmap_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.blend");
+    mcp.ok("exec", json!({"code": MAP_LIBRARY}));
+    mcp.ok("file", json!({"action": "save_as", "path": lib}));
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    let built = mcp.ok(
+        "exec",
+        json!({"code": format!("LIB = {:?}\n{MAP_SCENE}", lib.to_string_lossy())}),
+    );
+    // Local and linked collections share the name "Dup"; objects "Twin" too.
+    assert!(
+        built.text.contains("('Dup', 'Dup', True, 8, 9)"),
+        "{}",
+        built.text
+    );
+
+    // The scene's collection column, row by row and in order, is exactly
+    // users_collection: local before linked, every scene's master collection,
+    // excluded collections included.
+    let truth = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    let page = mcp.ok("scene", json!({"fields": ["coll"]}));
+    let listed: Vec<(String, Vec<String>)> = page
+        .text
+        .lines()
+        .filter_map(|l| l.split_once("  MESH  in ["))
+        .map(|(name, rest)| {
+            let colls = rest.trim_end_matches(']');
+            (
+                name.to_string(),
+                if colls.is_empty() {
+                    Vec::new()
+                } else {
+                    colls.split(", ").map(String::from).collect()
+                },
+            )
+        })
+        .collect();
+    let expected: Vec<(String, Vec<String>)> = truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                serde_json::from_value(r[2].clone()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, expected, "{}", page.text);
+    // The fixture really has the edge cases in it.
+    let shared = holders_of(&truth, "Shared");
+    assert_eq!(shared.len(), 4, "{shared:?}");
+    assert!(
+        shared.iter().filter(|c| *c == "Scene Collection").count() == 2
+            && shared.contains(&"ExclChild".to_string())
+            && shared.contains(&"Dup".to_string()),
+        "{shared:?}"
+    );
+    let lib_obj = truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[0] == "LibObj")
+        .unwrap();
+    let lib_holders: Vec<&str> = lib_obj[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert_eq!(lib_holders.len(), 4, "{lib_holders:?}");
+    assert!(
+        lib_holders.contains(&"Dup")
+            && lib_holders
+                .iter()
+                .any(|c| c.starts_with("Dup [") && c.contains("lib.blend")),
+        "a local and a linked Dup: {lib_holders:?}"
+    );
+
+    // Duplicate: the copy lands in the very collections of the original.
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["Dupe"]}),
+    );
+    let after = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    assert_eq!(
+        holders_of(&after, "Dupe.001"),
+        holders_of(&truth, "Dupe"),
+        "duplicate"
+    );
+
+    // Move: out of every holder (the second scene's and the excluded one
+    // too) into the target only; nothing else moves.
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "objects": ["Mover"], "collection": "Target", "options": {"mode": "move"}}),
+    );
+    // Unlink: out of every collection, kept as data.
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Unlinker"], "mode": "unlink"}),
+    );
+    let after = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    assert_eq!(holders_of(&after, "Mover"), ["Target"]);
+    assert!(
+        after.as_array().unwrap().iter().all(|r| r[0] != "Unlinker"),
+        "Unlinker is in no scene any more"
+    );
+    for name in ["Shared", "Dupe", "Twin", "LibObj", "LibSolo"] {
+        let full = truth
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[0] == name)
+            .map(|r| r[1].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        for f in full {
+            assert_eq!(holders_of(&after, &f), holders_of(&truth, &f), "{f}");
+        }
+    }
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['Unlinker']\n(len(o.users_collection), o.users, len(D.scenes['Second'].collection.objects))", "read_only": true}),
+    );
+    // Second's master collection kept Shared, Dupe and its copy, Twin,
+    // OnlySecond and LibObj.
+    assert!(left.text.contains("=> (0, 0, 6)"), "{}", left.text);
+
+    // The scene listing agrees again after the edits.
+    let truth = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    let page = mcp.ok("scene", json!({"fields": ["coll"]}));
+    for r in truth.as_array().unwrap() {
+        let colls: Vec<String> = serde_json::from_value(r[2].clone()).unwrap();
+        let row = format!(
+            "{}  MESH  in [{}]",
+            r[0].as_str().unwrap(),
+            colls.join(", ")
+        );
+        assert!(page.text.contains(&row), "{row}\n{}", page.text);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
