@@ -6221,6 +6221,64 @@ fn instance_argument_routes_a_call_whatever_is_active() {
         gone.text
     );
 
+    // Every tool advertises it.
+    let tools = mcp.request("tools/list", json!({}));
+    for tool in tools["result"]["tools"].as_array().unwrap() {
+        assert!(
+            tool["inputSchema"]["properties"]["instance"].is_object(),
+            "{} has no instance argument",
+            tool["name"]
+        );
+    }
+
+    // A batch goes to the instance named on it, and no step may name another.
+    mcp.ok(
+        "batch",
+        json!({"instance": first, "steps": [
+            {"op": "object", "args": {"action": "create", "kind": "cube", "name": "E2E_Batch"}}
+        ]}),
+    );
+    let batched = mcp.ok("scene", json!({"instance": first}));
+    assert!(batched.text.contains("E2E_Batch"), "{}", batched.text);
+    let step = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"op": "object", "args": {"action": "delete", "objects": ["Cube"], "instance": first}}
+        ]}),
+    );
+    assert!(
+        step.error && step.text.contains("not on a step"),
+        "{}",
+        step.text
+    );
+    assert!(mcp.ok("scene", json!({})).text.contains("Cube"));
+
+    // A render job belongs to the instance it was started from.
+    let job = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "CYCLES", "samples": 1, "resolution": [32, 32], "instance": first}),
+    );
+    let job_id = job.data["job_id"].as_str().unwrap().to_string();
+    let foreign = mcp.call(
+        "render",
+        json!({"action": "status", "job_id": job_id, "instance": second}),
+    );
+    assert!(
+        foreign.error && foreign.text.contains("belongs to instance"),
+        "{}",
+        foreign.text
+    );
+    let none = mcp.ok("render", json!({"action": "status", "instance": second}));
+    assert_eq!(none.data["jobs"], json!([]));
+    mcp.ok(
+        "render",
+        json!({"action": "cancel", "job_id": job_id, "instance": first}),
+    );
+
+    // Closing the named one leaves the active one running.
     mcp.ok("session", json!({"action": "close", "instance": first}));
+    let closed = mcp.call("scene", json!({"instance": first}));
+    assert!(closed.error, "{}", closed.text);
+    mcp.ok("scene", json!({"instance": second}));
     mcp.ok("session", json!({"action": "close"}));
 }

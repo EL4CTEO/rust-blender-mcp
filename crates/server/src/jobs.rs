@@ -124,6 +124,8 @@ impl Cell {
 
 pub struct JobRecord {
     pub id: String,
+    /// Pid of the Blender whose scene this job renders.
+    pub instance: Option<u32>,
     pub state: JobState,
     pub output: PathBuf,
     pub engine: Option<String>,
@@ -152,6 +154,17 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// Refuses a call that names another instance than the job's.
+    fn owned_by(&self, instance: Option<u32>) -> anyhow::Result<()> {
+        match (instance, self.instance) {
+            (Some(asked), Some(owner)) if asked != owner => bail!(
+                "render job '{}' belongs to instance {owner}, not {asked}",
+                self.id
+            ),
+            _ => Ok(()),
+        }
+    }
+
     pub fn elapsed(&self) -> f64 {
         self.elapsed_s
             .unwrap_or_else(|| self.started.elapsed().as_secs_f64())
@@ -558,6 +571,7 @@ impl RenderJobs {
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let rec = JobRecord {
             id: id.clone(),
+            instance: None,
             state: JobState::Running,
             frames: a.frames,
             message: None,
@@ -691,12 +705,25 @@ impl RenderJobs {
         Ok(initial)
     }
 
-    pub fn status(&self, job_id: Option<&str>) -> anyhow::Result<(String, Value)> {
+    /// `instance` is the one the call names: it sees only its own jobs.
+    /// Records the Blender whose scene a job renders.
+    pub fn claim(&self, job_id: &str, instance: u32) {
+        if let Some(job) = self.jobs.lock().unwrap().get_mut(job_id) {
+            job.instance = Some(instance);
+        }
+    }
+
+    pub fn status(
+        &self,
+        job_id: Option<&str>,
+        instance: Option<u32>,
+    ) -> anyhow::Result<(String, Value)> {
         let map = self.jobs.lock().unwrap();
         if let Some(id) = job_id {
             let job = map
                 .get(id)
                 .with_context(|| format!("unknown render job '{id}'"))?;
+            job.owned_by(instance)?;
             let (done, total, fraction) = job.progress();
             let mut text = format!(
                 "Job {} | state={} | {done}/{total} cell(s), {:.0}% | elapsed={:.2}s | output={}{}",
@@ -732,10 +759,13 @@ impl RenderJobs {
             }
             return Ok((text, job.to_json()));
         }
-        if map.is_empty() {
+        let mut list: Vec<&JobRecord> = map
+            .values()
+            .filter(|j| j.owned_by(instance).is_ok())
+            .collect();
+        if list.is_empty() {
             return Ok(("No background render jobs.".into(), json!({"jobs": []})));
         }
-        let mut list: Vec<&JobRecord> = map.values().collect();
         list.sort_by_key(|j| j.started);
         let lines: Vec<String> = list
             .iter()
@@ -754,11 +784,12 @@ impl RenderJobs {
         Ok((lines.join("\n"), json!({"jobs": arr})))
     }
 
-    pub fn cancel(&self, job_id: &str) -> anyhow::Result<(String, Value)> {
+    pub fn cancel(&self, job_id: &str, instance: Option<u32>) -> anyhow::Result<(String, Value)> {
         let mut map = self.jobs.lock().unwrap();
         let job = map
             .get_mut(job_id)
             .with_context(|| format!("unknown render job '{job_id}'"))?;
+        job.owned_by(instance)?;
         if let Some(tx) = job.cancel_tx.take() {
             let _ = tx.send(());
             job.state = JobState::Cancelled;
@@ -780,11 +811,13 @@ impl RenderJobs {
         job_id: &str,
         camera: Option<&str>,
         pass: Option<&str>,
+        instance: Option<u32>,
     ) -> anyhow::Result<(PathBuf, Value, Option<String>)> {
         let map = self.jobs.lock().unwrap();
         let job = map
             .get(job_id)
             .with_context(|| format!("unknown render job '{job_id}'"))?;
+        job.owned_by(instance)?;
         let mut data = job.to_json();
         if job.cells.is_empty() {
             if job.state != JobState::Succeeded {
@@ -935,6 +968,7 @@ mod tests {
     fn job(cells: &[&str]) -> JobRecord {
         JobRecord {
             id: "render-1-1".into(),
+            instance: None,
             state: JobState::Running,
             output: PathBuf::from("/tmp/out"),
             engine: Some("CYCLES".into()),
@@ -962,6 +996,36 @@ mod tests {
             result: None,
             cancel_tx: None,
         }
+    }
+
+    #[test]
+    fn a_job_answers_only_its_own_instance() {
+        let jobs = RenderJobs::default();
+        let mut mine = job(&[]);
+        mine.instance = Some(7);
+        jobs.jobs.lock().unwrap().insert(mine.id.clone(), mine);
+
+        // Unnamed and matching calls see it; another instance does not.
+        assert!(jobs.status(Some("render-1-1"), None).is_ok());
+        assert!(jobs.status(Some("render-1-1"), Some(7)).is_ok());
+        let other = jobs.status(Some("render-1-1"), Some(8)).unwrap_err();
+        assert!(
+            other.to_string().contains("belongs to instance 7"),
+            "{other}"
+        );
+        assert_eq!(jobs.status(None, Some(8)).unwrap().1, json!({"jobs": []}));
+        assert_eq!(
+            jobs.status(None, Some(7)).unwrap().1["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(jobs.cancel("render-1-1", Some(8)).is_err());
+        assert!(
+            jobs.output_for_image("render-1-1", None, None, Some(8))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1164,7 +1228,9 @@ mod tests {
         j.state = JobState::Succeeded;
         let jobs = RenderJobs::new();
         jobs.jobs.lock().unwrap().insert(j.id.clone(), j);
-        let (path, data, sha) = jobs.output_for_image("render-1-1", None, None).unwrap();
+        let (path, data, sha) = jobs
+            .output_for_image("render-1-1", None, None, None)
+            .unwrap();
         assert_eq!(path, dir.join("Cam_0002.png"));
         assert_eq!(data["source"], json!(path.to_string_lossy()));
         assert_eq!(sha, None);
@@ -1175,10 +1241,14 @@ mod tests {
             .get_mut("render-1-1")
             .unwrap()
             .frames = Some([3, 4, 1]);
-        let (path, _, _) = jobs.output_for_image("render-1-1", None, None).unwrap();
+        let (path, _, _) = jobs
+            .output_for_image("render-1-1", None, None, None)
+            .unwrap();
         assert_eq!(path, dir.join("Cam_0003.png"));
         std::fs::remove_dir_all(&dir).unwrap();
-        let e = jobs.output_for_image("render-1-1", None, None).unwrap_err();
+        let e = jobs
+            .output_for_image("render-1-1", None, None, None)
+            .unwrap_err();
         assert!(e.to_string().contains("no frame on disk"), "{e}");
     }
 

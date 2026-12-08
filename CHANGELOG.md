@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Every tool takes an optional `instance` (a Blender pid): the call goes to that instance without changing the active one, so several agents can share one server, each on its own Blender. `render` status, image and cancel with `instance` see only the jobs started from it. On a `batch` it goes on the call, not on a step.
+
+### Changed
+
+- The server keeps a connection to every instance it launched or addressed. A headless instance used to exit 2 s after another one became active; it now runs until `session action=close` or until the server stops.
+
 ## 0.5.0
 
 ### Breaking

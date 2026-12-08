@@ -47,15 +47,20 @@ pub struct Sessions {
     children: std::sync::Mutex<Vec<tokio::process::Child>>,
     /// Open connections by pid. A headless instance exits 2 s after its last
     /// connection drops, so each one is held here while another is active.
-    kept: std::sync::Mutex<HashMap<u32, Arc<Client>>>,
+    kept: Mutex<HashMap<u32, Arc<Client>>>,
 }
 
 tokio::task_local! {
-    /// The instance the current tool call names, instead of the active one.
-    pub static ROUTE: Option<u32>;
+    static ROUTE: Option<u32>;
 }
 
-fn routed_pid() -> Option<u32> {
+/// Runs one tool call for the instance it names, instead of the active one.
+pub async fn routed<F: Future>(pid: Option<u32>, call: F) -> F::Output {
+    ROUTE.scope(pid, call).await
+}
+
+/// The instance the current tool call names, if it names one.
+pub fn routed_pid() -> Option<u32> {
     ROUTE.try_with(|pid| *pid).ok().flatten()
 }
 
@@ -320,27 +325,29 @@ impl Sessions {
         }
     }
 
-    fn kept(&self, pid: u32) -> Option<Arc<Client>> {
-        let mut kept = self.kept.lock().unwrap();
+    /// Holds a connection, and lets go of the ones Blender has closed.
+    async fn keep(&self, client: &Arc<Client>) {
+        let mut kept = self.kept.lock().await;
         kept.retain(|_, c| !c.is_closed());
-        kept.get(&pid).cloned()
+        kept.insert(client.info.pid, client.clone());
     }
 
     /// The connection to one instance, leaving the active one as it is.
     async fn instance(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
         self.check_pid(pid)?;
-        if self.cfg.remote.is_some() {
-            self.check_local("address an instance by pid")?;
-        }
-        if let Some(client) = self.kept(pid) {
-            return Ok(client);
+        self.check_local("address an instance by pid")?;
+        // Held across the connect: one instance gets one connection, so its
+        // calls arrive in the order they were made.
+        let mut kept = self.kept.lock().await;
+        if let Some(client) = kept.get(&pid).filter(|c| !c.is_closed()) {
+            return Ok(client.clone());
         }
         let info = discover()
             .into_iter()
             .find(|i| i.pid == pid)
             .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
         let client = self.connect(info).await?;
-        self.kept.lock().unwrap().insert(pid, client.clone());
+        kept.insert(pid, client.clone());
         Ok(client)
     }
 
@@ -397,6 +404,7 @@ impl Sessions {
             }
             match self.connect(info.clone()).await {
                 Ok(c) => {
+                    self.keep(&c).await;
                     *active = Some(c.clone());
                     return Ok(c);
                 }
@@ -510,7 +518,7 @@ impl Sessions {
             *active = None;
         }
         drop(active);
-        self.kept.lock().unwrap().remove(&pid);
+        self.kept.lock().await.remove(&pid);
         tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
             .context("Blender accepted shutdown but took too long to exit.")??;
@@ -592,7 +600,7 @@ impl Sessions {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let client = self.connect(info).await?;
-        self.kept.lock().unwrap().insert(pid, client.clone());
+        self.keep(&client).await;
         // Headless instances are this server's to clean up; an interactive
         // one is the user's and outlives it.
         if headless {
