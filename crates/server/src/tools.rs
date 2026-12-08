@@ -305,7 +305,7 @@ impl BlenderServer {
 #[tool_router]
 impl BlenderServer {
     #[tool(
-        description = "Run Python in Blender as one transaction. Returns printed output, the value of a trailing expression, and a diff of what changed in the scene. On an exception the scene is rolled back. Use it for anything the dedicated tools do not cover."
+        description = "Run Python in Blender as one transaction. Returns printed output, the value of a trailing expression, and a diff of what changed in the scene. On an exception the scene is rolled back. Use it for anything the dedicated tools do not cover. Default to read_only=true for queries: a read-write call always marks the file changed and adds an undo step."
     )]
     async fn exec(
         &self,

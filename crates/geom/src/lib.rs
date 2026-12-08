@@ -245,14 +245,14 @@ pub fn analyze(m: &MeshData) -> Analysis {
     // Edges: boundary, non-manifold, wire, zero length. Shells via union-find.
     let mut parent: Vec<u32> = (0..nv as u32).collect();
     let mut used = vec![false; nv];
-    for e in 0..ne {
+    for (e, &faces) in edge_faces.iter().enumerate() {
         let (v0, v1) = (m.edges[e * 2] as usize, m.edges[e * 2 + 1] as usize);
         if v0 >= nv || v1 >= nv {
             continue;
         }
         used[v0] = true;
         used[v1] = true;
-        match edge_faces[e] {
+        match faces {
             0 => a.wire_edges += 1,
             1 => a.boundary_edges += 1,
             2 => {}
