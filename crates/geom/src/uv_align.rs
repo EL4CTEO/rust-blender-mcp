@@ -67,10 +67,17 @@ pub fn texel_density(m: &MeshData, co: &[V3]) -> Vec<f64> {
     };
     let mut out = Vec::new();
     for f in 0..m.faces() {
+        let p = |i: usize| co[m.loop_verts[i] as usize];
+        let tri = |(a, b, c)| cross(sub(p(b), p(a)), sub(p(c), p(a)));
+        // The way the face points. A fan triangle that lies outside a concave
+        // face points the other way and is taken away, as it is in UV space.
+        let normal = fan(m, f)
+            .map(tri)
+            .fold([0.0; 3], |s, n| [s[0] + n[0], s[1] + n[1], s[2] + n[2]]);
         let (mut area, mut uv_area) = (0.0, 0.0);
         for (a, b, c) in fan(m, f) {
-            let p = |i: usize| co[m.loop_verts[i] as usize];
-            area += len(cross(sub(p(b), p(a)), sub(p(c), p(a)))) / 2.0;
+            let n = tri((a, b, c));
+            area += len(n).copysign(dot(n, normal)) / 2.0;
             let q = |i: usize| (uvs[i * 2] as f64, uvs[i * 2 + 1] as f64);
             let (qa, qb, qc) = (q(a), q(b), q(c));
             uv_area += ((qb.0 - qa.0) * (qc.1 - qa.1) - (qc.0 - qa.0) * (qb.1 - qa.1)) / 2.0;
@@ -298,6 +305,26 @@ mod tests {
         assert!((d[0] - 2.0).abs() < 1e-6, "{d:?}");
         assert_eq!(spread(&[3.0, 1.0, 2.0, 10.0]), Some((1.0, 2.5, 10.0)));
         assert_eq!(spread(&[]), None);
+    }
+
+    #[test]
+    fn texel_density_of_a_concave_face() {
+        // An L-shaped floor of 3 m2, its UVs a plain top-down projection at
+        // 1 m per UV unit. Starting at a corner the face is not star-shaped
+        // from, part of the fan lies outside the face.
+        let l = [[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]];
+        for first in 0..l.len() {
+            let ring: Vec<[f32; 2]> = (0..l.len()).map(|i| l[(first + i) % l.len()]).collect();
+            let m = MeshData {
+                co: ring.iter().flat_map(|p| [p[0], p[1], 0.]).collect(),
+                loop_verts: (0..l.len() as i32).collect(),
+                loop_start: vec![0],
+                uv: Some(ring.iter().flatten().copied().collect()),
+                ..Default::default()
+            };
+            let d = texel_density(&m, &world(&m, 1.0));
+            assert!((d[0] - 1.0).abs() < 1e-9, "from corner {first}: {d:?}");
+        }
     }
 
     #[test]
