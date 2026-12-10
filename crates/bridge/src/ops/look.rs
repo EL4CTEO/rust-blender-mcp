@@ -236,6 +236,11 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     let scene = bpy.path("context.scene")?;
     let mut scratch = Scratch::default();
     let frame0 = scene.i("frame_current")?;
+    let had_render_result = bpy
+        .path("data.images")
+        .and_then(|imgs| imgs.call_method1("get", ("Render Result",)))
+        .map(|img| !img.is_none())
+        .unwrap_or(true);
     let ov = ctx::enter(py)?;
     let result = shoot(py, a, &scene, &mut scratch);
     let Scratch {
@@ -266,6 +271,16 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     }
     if scene.i("frame_current").unwrap_or(frame0) != frame0 {
         let _ = scene.call_method1("frame_set", (frame0,));
+    }
+    // Headless captures go through the render pipeline, which creates a
+    // `Render Result` image if the scene did not already have one. Remove it
+    // so `look` leaves bpy.data.images untouched and does not pollute undo.
+    if !had_render_result
+        && let Ok(images) = bpy.path("data.images")
+        && let Ok(rr) = images.call_method1("get", ("Render Result",))
+        && !rr.is_none()
+    {
+        let _ = images.call_method1("remove", (rr,));
     }
     ov.exit();
     result
@@ -852,12 +867,14 @@ fn shoot<'py>(
     let mut capture = |label: &str| -> Result<(), crate::error::OpErr> {
         if viewport || offscreen {
             bpy.path("ops.render.opengl")?.call(
-                (),
+                ("EXEC_DEFAULT", false),
                 Some(&kwargs!(py, "write_still" => true, "view_context" => viewport)),
             )?;
         } else {
-            bpy.path("ops.render.render")?
-                .call((), Some(&kwargs!(py, "write_still" => true)))?;
+            bpy.path("ops.render.render")?.call(
+                ("EXEC_DEFAULT", false),
+                Some(&kwargs!(py, "write_still" => true)),
+            )?;
         }
         crate::prof::mark("draw+write");
         let bytes = std::fs::read(&shot)

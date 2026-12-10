@@ -341,3 +341,80 @@ pub fn diff(a: &Snap, b: &Snap) -> Option<String> {
     }
     Some(lines.join("\n"))
 }
+
+/// True when the only tracked difference between two snapshots is the removal
+/// of Blender's transient `Render Result` image datablock.
+pub fn is_render_result_only(a: &Snap, b: &Snap) -> bool {
+    diff(a, b).as_deref() == Some("- image Render Result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_snap() -> Snap {
+        Snap {
+            objs: HashMap::new(),
+            ids: vec![BTreeSet::new(); ID_KINDS.len()],
+            active: String::new(),
+            mode: "OBJECT".into(),
+            frame: 1,
+            level: Detail::Full,
+        }
+    }
+
+    fn images_idx() -> usize {
+        ID_KINDS
+            .iter()
+            .position(|(attr, _)| *attr == "images")
+            .unwrap()
+    }
+
+    #[test]
+    fn render_result_only_removal_is_detected() {
+        let mut before = empty_snap();
+        before.ids[images_idx()].insert("Render Result".into());
+        let after = empty_snap();
+        assert!(is_render_result_only(&before, &after));
+    }
+
+    #[test]
+    fn render_result_removal_with_object_change_is_not_render_result_only() {
+        let mut before = empty_snap();
+        before.ids[images_idx()].insert("Render Result".into());
+        before.objs.insert(
+            1,
+            ObjSnap {
+                name: "Kolo_L".into(),
+                kind: "MESH".into(),
+                loc: [0.85, 0.0, 0.5],
+                ..Default::default()
+            },
+        );
+        let mut after = empty_snap();
+        after.objs.insert(
+            1,
+            ObjSnap {
+                name: "Kolo_L".into(),
+                kind: "MESH".into(),
+                loc: [0.62, 0.0, 0.5],
+                ..Default::default()
+            },
+        );
+        assert!(!is_render_result_only(&before, &after));
+    }
+
+    #[test]
+    fn other_image_or_no_change_or_addition_is_not_render_result_only() {
+        let empty = empty_snap();
+        assert!(!is_render_result_only(&empty, &empty));
+
+        let mut with_tex = empty_snap();
+        with_tex.ids[images_idx()].insert("Albedo.png".into());
+        assert!(!is_render_result_only(&with_tex, &empty));
+
+        let mut with_rr = empty_snap();
+        with_rr.ids[images_idx()].insert("Render Result".into());
+        assert!(!is_render_result_only(&empty, &with_rr));
+    }
+}

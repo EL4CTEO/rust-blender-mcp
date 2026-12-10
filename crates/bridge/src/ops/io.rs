@@ -1569,6 +1569,8 @@ fn validate(py: Python<'_>, a: &FileArgs, current: &str) -> OpResult {
 }
 
 pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
+    const MAX_RENDER_RESULT_SKIPS: usize = 8;
+
     let before = snapshot::take(py)?;
     let op = bpy(py)?
         .path("ops.ed")?
@@ -1576,22 +1578,40 @@ pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
     let ov = ctx::enter(py)?;
     let steps = a.steps.unwrap_or(1).clamp(1, 64);
     let mut done = 0;
-    for _ in 0..steps {
+    let mut skipped_render_result = 0usize;
+    let mut cur: Option<snapshot::Snap> = None;
+    while done < steps {
         match op.call0() {
-            Ok(r) if r.contains("FINISHED").unwrap_or(false) => done += 1,
+            Ok(r) if r.contains("FINISHED").unwrap_or(false) => {
+                if !a.redo {
+                    let next = snapshot::take(py)?;
+                    let prev = cur.as_ref().unwrap_or(&before);
+                    let only_rr = snapshot::is_render_result_only(prev, &next);
+                    cur = Some(next);
+                    if only_rr && skipped_render_result < MAX_RENDER_RESULT_SKIPS {
+                        skipped_render_result += 1;
+                        continue;
+                    }
+                }
+                done += 1;
+            }
             _ => break,
         }
     }
     ov.exit();
     let word = if a.redo { "Redid" } else { "Undid" };
-    if done > 0 {
+    if done > 0 || skipped_render_result > 0 {
         crate::runtime::scene_changed();
     }
     let mut text = format!("{word} {done} of {steps} step(s).");
     if done < steps {
         text.push_str(" Nothing more in the history.");
     }
-    match snapshot::diff(&before, &snapshot::take(py)?) {
+    let after = match cur {
+        Some(s) => s,
+        None => snapshot::take(py)?,
+    };
+    match snapshot::diff(&before, &after) {
         Some(d) => text.push_str(&format!("\nchanges:\n{d}\n")),
         None => text.push_str("\nNo tracked change in the scene."),
     }

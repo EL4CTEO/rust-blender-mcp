@@ -6465,6 +6465,83 @@ fn undo_after_look_undoes_the_edit() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// When a scene has no pre-existing Render Result image (such as after opening
+/// a saved file or an empty scene), a headless look must clean up the temporary
+/// Render Result it created so undo neither spends itself on it nor lists it
+/// in the undo diff (issue 33). Also verifies that undo skips past a
+/// Render-Result-only undo step if one is ever on the stack.
+#[test]
+#[ignore = "needs Blender installed"]
+fn headless_look_does_not_leave_render_result_or_pollute_undo() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // Remove any startup Render Result image so look starts without one.
+    mcp.ok(
+        "exec",
+        json!({
+            "code": "rr = D.images.get('Render Result')\nif rr is not None: D.images.remove(rr)",
+            "label": "drop startup render result"
+        }),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [3, 0, 0]}),
+    );
+    mcp.ok(
+        "look",
+        json!({"view": "angles", "targets": ["Cube"], "shading": "material", "size": 128, "angles": ["front", "iso"]}),
+    );
+    let check = mcp.ok(
+        "exec",
+        json!({
+            "code": "print('Render Result' in D.images)",
+            "read_only": true
+        }),
+    );
+    assert!(
+        check.text.contains("False"),
+        "headless look left Render Result behind: {}",
+        check.text
+    );
+    let undone = mcp.ok("undo", json!({}));
+    assert!(
+        undone.text.contains("Cube: location"),
+        "undo did not revert Cube transform: {}",
+        undone.text
+    );
+    assert!(
+        !undone.text.contains("Render Result"),
+        "undo diff was polluted by Render Result: {}",
+        undone.text
+    );
+    assert!(undone.text.contains("Undid 1 of 1"), "{}", undone.text);
+
+    // If a Render-Result-only undo step ever ends up on top of the stack,
+    // undo must skip past it and undo the real edit underneath.
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [5, 0, 0]}),
+    );
+    mcp.ok(
+        "exec",
+        json!({
+            "code": "D.images.new('Render Result', 8, 8)",
+            "label": "simulate render result undo step"
+        }),
+    );
+    let undone2 = mcp.ok("undo", json!({}));
+    assert!(
+        undone2.text.contains("Cube: location"),
+        "undo spent itself on the Render Result step instead of Cube: {}",
+        undone2.text
+    );
+    assert!(undone2.text.contains("Undid 1 of 1"), "{}", undone2.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// A synthetic heavy scene: 25,000 objects sharing one triangle, spread over
 /// 150 collections nested 15 deep, some in two collections, some in the scene
 /// collection, some also in a collection outside the scene.
