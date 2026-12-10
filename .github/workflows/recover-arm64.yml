@@ -1,0 +1,55 @@
+name: Recover v0.5.5 Apple Silicon
+on:
+  push:
+    branches: [recovery/42-v055-arm64, recovery/42-v055-arm64-live]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a54655ba1d94d91bd741008cbd6c3bf3ae7f8e13
+          persist-credentials: false
+      - run: test "$(uname -m)" = arm64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build and package
+        if: github.ref_name == 'recovery/42-v055-arm64'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p rust-blender-mcp -p bmcp-bridge
+          name=rust-blender-mcp-aarch64-apple-darwin
+          out=target/aarch64-apple-darwin/release
+          mkdir "$name" assets
+          cp "$out/rust-blender-mcp" "$out/libbmcp_bridge.dylib" README.md LICENSE "$name/"
+          cp "$out/libbmcp_bridge.dylib" assets/bmcp_bridge-macos-arm64.so
+          tar czf "assets/$name.tar.gz" "$name"
+          shasum -a 256 assets/*
+      - name: Install Blender
+        run: |
+          curl -fsSL --retry 5 https://download.blender.org/release/Blender5.3/blender-5.3.0-macos-arm64.dmg -o "$RUNNER_TEMP/blender.dmg"
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/blender.dmg"
+          echo "BLENDER_PATH=$RUNNER_TEMP/dmg/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV"
+      - name: Test bundled installation
+        if: github.ref_name == 'recovery/42-v055-arm64'
+        run: |
+          mkdir "$RUNNER_TEMP/bundle"
+          tar xzf assets/*.tar.gz -C "$RUNNER_TEMP/bundle"
+          "$RUNNER_TEMP/bundle/rust-blender-mcp-aarch64-apple-darwin/rust-blender-mcp" install
+      - name: Test published installation
+        if: github.ref_name == 'recovery/42-v055-arm64-live'
+        run: |
+          cargo install rust-blender-mcp --locked --version '=0.5.5' --root "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/rust-blender-mcp" install
+      - name: Check Blender loaded the native bridge
+        run: |
+          "$BLENDER_PATH" --background --python-exit-code 1 --python-expr 'import sys; assert any(getattr(m,"__file__","") and m.__file__.endswith("/bmcp_bridge.so") for m in tuple(sys.modules.values()))'
+      - uses: actions/upload-artifact@v7
+        if: github.ref_name == 'recovery/42-v055-arm64'
+        with:
+          name: assets-aarch64-apple-darwin
+          path: assets/
+          if-no-files-found: error
