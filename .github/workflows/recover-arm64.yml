@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
