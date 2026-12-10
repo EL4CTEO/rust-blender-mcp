@@ -46,7 +46,7 @@ jobs:
           "$RUNNER_TEMP/clean/bin/rust-blender-mcp" install
       - name: Check Blender loaded the native bridge
         run: |
-          "$BLENDER_PATH" --background --python-exit-code 1 --python-expr 'import sys; assert any(getattr(m,"__file__","") and m.__file__.endswith("/bmcp_bridge.so") for m in tuple(sys.modules.values()))'
+          "$BLENDER_PATH" --background --python-exit-code 1 --python-expr 'from bl_ext.user_default.rust_blender_mcp import bmcp_bridge; assert bmcp_bridge.__version__ == "0.5.5"; assert bmcp_bridge.connection_count() == 0'
       - uses: actions/upload-artifact@v7
         if: github.ref_name == 'recovery/42-v055-arm64'
         with:
