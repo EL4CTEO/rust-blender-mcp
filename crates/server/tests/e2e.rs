@@ -4189,6 +4189,44 @@ fn material_repair_manifest_and_uv_align() {
     assert_eq!(deck["orientation"]["islands_over_tolerance"], 1);
     assert!((deck["texel_density"]["median"].as_f64().unwrap() - 2.0).abs() < 1e-4);
     assert!(audit.text.contains("m per UV unit"), "{}", audit.text);
+    // Texel density takes a face's area from Blender's triangles of it. An
+    // L-shaped floor of 3 m2 reads 1 m per UV unit from whichever corner the
+    // face starts at, and a warped quad, which Blender cuts along its second
+    // diagonal into sqrt(11) m2, reads the root of that on a unit UV square.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def face(name, pts, uvs):
+    me = D.meshes.new(name)
+    me.from_pydata(pts, [], [tuple(range(len(pts)))])
+    me.update()
+    layer = me.uv_layers.new(name='UVMap')
+    for i, uv in enumerate(uvs):
+        layer.data[i].uv = uv
+    C.scene.collection.objects.link(D.objects.new(name, me))
+l = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+for first in range(len(l)):
+    ring = l[first:] + l[:first]
+    face('E2E_L%d' % first, [(x, y, 0) for x, y in ring], ring)
+face('E2E_Warped', [(0, 0, 0), (1, 0, 3), (1, 1, 0), (0, 1, 1)], [(0, 0), (1, 0), (1, 1), (0, 1)])
+"#}),
+    );
+    let faces = [
+        ("E2E_L0", 1.0),
+        ("E2E_L1", 1.0),
+        ("E2E_L2", 1.0),
+        ("E2E_L3", 1.0),
+        ("E2E_L4", 1.0),
+        ("E2E_L5", 1.0),
+        ("E2E_Warped", 11f64.sqrt().sqrt()),
+    ];
+    for (name, expected) in faces {
+        let audit = mcp.ok("uv", json!({"objects": [name], "method": "audit"}));
+        let density = audit.data["objects"][0]["texel_density"]["median"]
+            .as_f64()
+            .unwrap();
+        assert!((density - expected).abs() < 1e-4, "{name}: {}", audit.text);
+    }
     let aligned = mcp.ok(
         "uv",
         json!({"objects": ["E2E_Deck"], "method": "align", "direction": [1, 0, 0]}),
