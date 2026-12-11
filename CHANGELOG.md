@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `assets` takes a `source`: `polyhaven` (the default, as before), `sketchfab` or `polypizza`. Sketchfab search lists downloadable models with author, licence, face count, download size and animation; import downloads the .glb (or the glTF archive, unpacked safely) and needs a Sketchfab API token (`--sketchfab-token` or `BMCP_SKETCHFAB_TOKEN`). Poly Pizza search and import need an API key (`--polypizza-key` or `BMCP_POLYPIZZA_KEY`). Downloads are cached per model, and the import reply gives the credit line when the licence asks for one. Keys are redacted from debug output, sent only to their own service over HTTPS with redirects refused, and removed from the environment of the Blenders the server starts. Downloaded models are imported only when every file they refer to is embedded or inside their own folder.
+
 ## 0.5.5
 
 ### New

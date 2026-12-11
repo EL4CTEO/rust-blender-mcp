@@ -22,6 +22,8 @@ pub struct Config {
     pub remote: Option<Remote>,
     /// Make launched instances also listen on TCP at this address.
     pub tcp_listen: Option<String>,
+    /// Credentials of the asset libraries that need them.
+    pub asset_keys: crate::assets::AssetKeys,
 }
 
 /// A bridge reached over TCP.
@@ -572,6 +574,9 @@ impl Sessions {
             )
         };
         let mut cmd = tokio::process::Command::new(&blender);
+        for var in crate::assets::KEY_VARS {
+            cmd.env_remove(var);
+        }
         if headless {
             cmd.arg("--background");
         }

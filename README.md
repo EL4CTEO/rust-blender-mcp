@@ -51,7 +51,7 @@ the bridge status, connected clients, and Blender PID.
 |---|---|
 | See | `scene` `inspect` (datablocks, the Blender API, mesh data) `look` `measure` (distances, rays, sections and mesh checks) |
 | Build | `object` `modifier` `mesh_edit` (and raw geometry) `set` |
-| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven) |
+| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven, Sketchfab, Poly Pizza) |
 | Animate and render | `animate` `stage` `render` |
 | Files and sessions | `file` (open, save, export, import, validate) `undo` `session` |
 | Anything else | `exec` (Python, as a transaction) `batch` (many calls, one undo step) |
@@ -70,6 +70,8 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--connect <host:port>` | `BMCP_CONNECT` | Talk to a remote bridge over TCP instead of local instances |
 | `--token <token>` | `BMCP_TOKEN` | Token of that remote bridge (the `token` field of its instance file) |
 | `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
+| `--sketchfab-token <token>` | `BMCP_SKETCHFAB_TOKEN` | [Sketchfab API token](https://sketchfab.com/settings/password), to import Sketchfab models (search works without it) |
+| `--polypizza-key <key>` | `BMCP_POLYPIZZA_KEY` | [Poly Pizza API key](https://poly.pizza/settings/api), to search and import Poly Pizza models |
 
 ### Remote Blender
 

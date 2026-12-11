@@ -874,7 +874,11 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
         ),
     )
     .with_context(|| format!("writing {}", script_file.display()))?;
-    let run = tokio::process::Command::new(blender)
+    let mut cmd = tokio::process::Command::new(blender);
+    for var in crate::assets::KEY_VARS {
+        cmd.env_remove(var);
+    }
+    let run = cmd
         .args([
             "--background",
             "--factory-startup",

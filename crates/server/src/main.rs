@@ -65,6 +65,24 @@ struct Opts {
     /// this address (port 0 picks a free port).
     #[arg(long, env = "BMCP_TCP_LISTEN", global = true, value_name = "HOST:PORT")]
     tcp_listen: Option<String>,
+    /// Sketchfab API token (https://sketchfab.com/settings/password), needed
+    /// to import Sketchfab models. Searching works without one.
+    #[arg(
+        long,
+        env = "BMCP_SKETCHFAB_TOKEN",
+        global = true,
+        hide_env_values = true
+    )]
+    sketchfab_token: Option<String>,
+    /// Poly Pizza API key (https://poly.pizza/settings/api), needed to search
+    /// and import Poly Pizza models.
+    #[arg(
+        long,
+        env = "BMCP_POLYPIZZA_KEY",
+        global = true,
+        hide_env_values = true
+    )]
+    polypizza_key: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -101,6 +119,10 @@ enum Command {
     },
 }
 
+fn nonblank(value: &Option<String>) -> Option<String> {
+    value.clone().filter(|v| !v.trim().is_empty())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -119,6 +141,10 @@ async fn main() -> anyhow::Result<()> {
         factory_startup: cli.opts.factory_startup,
         remote,
         tcp_listen: cli.opts.tcp_listen.clone().filter(|a| !a.trim().is_empty()),
+        asset_keys: assets::AssetKeys {
+            sketchfab: nonblank(&cli.opts.sketchfab_token),
+            polypizza: nonblank(&cli.opts.polypizza_key),
+        },
     };
     let sessions = Arc::new(Sessions::new(cfg));
     match cli.command.unwrap_or(Command::Serve) {
