@@ -62,7 +62,11 @@ fn stable_copy() -> anyhow::Result<PathBuf> {
 }
 
 fn run(blender: &Path, args: &[&str]) -> anyhow::Result<(bool, String)> {
-    let out = Command::new(blender)
+    let mut cmd = Command::new(blender);
+    for var in crate::assets::KEY_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd
         .args(args)
         .output()
         .with_context(|| format!("running {}", blender.display()))?;
