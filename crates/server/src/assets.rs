@@ -22,7 +22,7 @@ pub enum AssetSource {
     /// CC0 HDRIs, PBR textures and models. No account needed.
     #[default]
     Polyhaven,
-    /// User-made models under Creative Commons licences. Search is open;
+    /// User-made models, each with its own licence. Search is open;
     /// import needs an API token.
     Sketchfab,
     /// Low-poly models, CC0 or CC-BY. Needs an API key.
@@ -123,6 +123,13 @@ fn call(url: &str, headers: &[(&str, &str)]) -> anyhow::Result<ureq::http::Respo
     }
     let response = request
         .call()
+        // This error names the whole URL, signature included.
+        .map_err(|e| match e {
+            ureq::Error::RequireHttpsOnly(_) => {
+                anyhow::anyhow!("redirected to an address that is not https")
+            }
+            e => e.into(),
+        })
         .with_context(|| format!("requesting {}", redact(url)))?;
     if !response.status().is_success() {
         bail!(
@@ -228,6 +235,15 @@ fn download(
         expected,
     )
     .and_then(|()| Ok(std::fs::rename(&partial, dest)?))
+    // Windows refuses to replace a file another program has open. If that
+    // file is already the announced size, it is the one wanted.
+    .or_else(|e| match std::fs::metadata(dest) {
+        Ok(meta) if Some(meta.len()) == expected => {
+            let _ = std::fs::remove_file(&partial);
+            Ok(())
+        }
+        _ => Err(e),
+    })
     .with_context(|| format!("downloading {}", redact(url)));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -276,7 +292,9 @@ fn check_model_refs(model: &Path) -> anyhow::Result<()> {
             let Some(uri) = item.get("uri").and_then(Value::as_str) else {
                 continue;
             };
-            if uri.starts_with("data:") {
+            // Blender decodes a data: URI only when it is base64, and opens
+            // any other one as a file path.
+            if uri.starts_with("data:") && uri.contains(";base64,") {
                 continue;
             }
             let path = percent_decode(uri)
@@ -284,8 +302,10 @@ fn check_model_refs(model: &Path) -> anyhow::Result<()> {
                 .filter(|p| {
                     let p = Path::new(p);
                     !p.is_absolute()
-                        && p.components()
-                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && p.components().all(|c| {
+                            use std::path::Component::{CurDir, Normal};
+                            matches!(c, Normal(_) | CurDir)
+                        })
                 })
                 .with_context(|| format!("the model refers to a file outside its folder: {uri}"))?;
             let target = dir.join(&path).canonicalize().with_context(|| {
@@ -665,12 +685,14 @@ mod tests {
             assert_eq!(as_gltf.is_ok(), as_glb.is_ok(), "{as_gltf:?} {as_glb:?}");
             as_gltf
         };
-        assert!(check(r#"{"buffers":[{"uri":"scene.bin"}],"images":[{"uri":"textures/base%20color.png"},{"uri":"data:image/png;base64,AA"},{"bufferView":0}]}"#).is_ok());
+        assert!(check(r#"{"buffers":[{"uri":"scene.bin"}],"images":[{"uri":"textures/base%20color.png"},{"uri":"data:image/png;base64,AA"},{"uri":"./textures/base%20color.png"},{"bufferView":0}]}"#).is_ok());
         for bad in [
             "../secret.txt",
             "%2E%2E/secret.txt",
             "/etc/passwd",
             "file:///etc/passwd",
+            // Not base64, so Blender would open it as a path.
+            "data:/../../secret.txt",
             "C:/Windows/win.ini",
             // A JSON-escaped backslash path.
             "textures\\\\..\\\\..\\\\secret.txt",

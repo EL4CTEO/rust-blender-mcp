@@ -1,4 +1,4 @@
-//! Sketchfab: user-made models under Creative Commons licences. Search needs
+//! Sketchfab: user-made models, each with its own licence. Search needs
 //! no account; downloading needs the API token of a Sketchfab account.
 
 use super::{
@@ -123,6 +123,9 @@ fn credit(info: &Value) -> String {
     );
     if licence.contains("Attribution") {
         out.push_str(". Credit the author when you use it");
+    }
+    if licence.contains("NonCommercial") {
+        out.push_str(". Not for commercial use");
     }
     out
 }
@@ -338,6 +341,9 @@ mod tests {
         assert!(c.starts_with("\"Wooden desk\" by The Maker, CC Attribution (https://"));
         assert!(c.ends_with("Credit the author when you use it"));
         let mut cc0 = sample();
+        let mut nc = sample();
+        nc["license"]["label"] = json!("CC Attribution-NonCommercial");
+        assert!(credit(&nc).ends_with("Not for commercial use"));
         cc0["license"]["label"] = json!("CC0 Public Domain");
         assert!(!credit(&cc0).contains("Credit"));
     }
