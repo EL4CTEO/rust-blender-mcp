@@ -22,17 +22,20 @@ pub(crate) fn channels<'py>(id: &Obj<'py>) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>
     let Some(action) = ad.opt("action")? else {
         return Ok(out);
     };
-    if let Ok(curves) = action.getattr("fcurves") {
+    // Slotted actions keep a flat `fcurves` until 5.0, but it only shows the
+    // first slot, which may animate something else.
+    let slot = if ad.hasattr("action_slot")? {
+        let Some(slot) = ad.opt("action_slot")? else {
+            return Ok(out);
+        };
+        slot.i("handle").ok()
+    } else {
+        let curves = action.g("fcurves")?;
         for f in curves.each()? {
             out.push((curves.clone(), f));
         }
         return Ok(out);
-    }
-    let slot = ad
-        .getattr("action_slot")
-        .ok()
-        .filter(|s| !s.is_none())
-        .and_then(|s| s.i("handle").ok());
+    };
     for layer in action.g("layers")?.each()? {
         for strip in layer.g("strips")?.each()? {
             let Ok(bags) = strip.getattr("channelbags") else {

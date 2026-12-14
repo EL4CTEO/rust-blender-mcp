@@ -7771,6 +7771,26 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     );
     assert!(left.contains("1 None None"), "{left}");
 
+    // Two objects on one action: clearing one leaves the other's keys alone.
+    exec(
+        &mut mcp,
+        "a = D.objects.new('ShareA', None)\nb = D.objects.new('ShareB', None)\nfor o in (a, b):\n    C.scene.collection.objects.link(o)\na.keyframe_insert('location', frame=1)\nb.animation_data_create().action = a.animation_data.action\nif hasattr(b.animation_data, 'action_slot'):\n    b.animation_data.action_slot = a.animation_data.action.slots.new('OBJECT', 'ShareB')\nelse:\n    b.animation_data.action = a.animation_data.action.copy()\nb.keyframe_insert('location', frame=1)",
+    );
+    mcp.ok(
+        "animate",
+        json!({"action": "clear", "target": "object:ShareB", "path": "location"}),
+    );
+    let kept = mcp.ok(
+        "animate",
+        json!({"action": "get", "target": "object:ShareA"}),
+    );
+    assert!(kept.text.contains("location"), "{}", kept.text);
+
+    // EEVEE by any name it has had.
+    for engine in ["EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"] {
+        mcp.ok("render", json!({"action": "configure", "engine": engine}));
+    }
+
     // A curve that already existed carries the camera; a parented one is refused.
     exec(
         &mut mcp,
@@ -7841,6 +7861,15 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("file", json!({"action": "purge"}));
     let info = mcp.ok("file", json!({"action": "info"}));
     assert!(info.text.contains("unsaved changes: yes"), "{}", info.text);
+
+    // Light groups made for one render do not stay behind.
+    mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [16, 16], "preview_size": 0,
+               "light_groups": "per_light", "output": path("lg.png")}),
+    );
+    let groups = exec(&mut mcp, "print(len(C.view_layer.lightgroups))");
+    assert!(groups.contains('0'), "{groups}");
 
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
