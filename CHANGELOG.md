@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.7
+
+### New
+
+- The MCP panel in Blender has a Model Libraries section to add, change or remove the Sketchfab and Poly Pizza keys. They are saved in a file only your user can read, not in Blender preferences or `.blend` files, and work at once. Environment variables and options still take priority.
+
+### Changed
+
+- A simpler panel: a plain connection status, with the process ID, version and setup guide under Details.
+
 ## 0.5.6
 
 ### New

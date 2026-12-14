@@ -754,7 +754,7 @@ impl BlenderServer {
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
-                let keys = self.sessions.cfg.asset_keys.clone();
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 // Nothing goes to Blender: later calls need not wait for the web.
                 crate::order::let_next_go();
                 let found = tokio::task::spawn_blocking(move || match source {
@@ -788,7 +788,7 @@ impl BlenderServer {
                     ));
                 }
                 let (id2, res) = (id.clone(), args.resolution.clone());
-                let keys = self.sessions.cfg.asset_keys.clone();
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 let fetched =
                     tokio::task::spawn_blocking(move || match args.source.unwrap_or_default() {
                         AssetSource::Polyhaven => assets::fetch(&id2, res.as_deref()),

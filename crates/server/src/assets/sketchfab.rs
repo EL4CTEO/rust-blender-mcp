@@ -18,7 +18,7 @@ const PAGE: usize = 24;
 const MAX_PAGES: usize = 5;
 /// Files an archive may hold.
 const MAX_ENTRIES: usize = 10_000;
-pub const TOKEN_HELP: &str = "Set BMCP_SKETCHFAB_TOKEN (or --sketchfab-token) to the API token on https://sketchfab.com/settings/password.";
+pub const TOKEN_HELP: &str = "Add it in Blender (sidebar N > MCP > Model Libraries) or set BMCP_SKETCHFAB_TOKEN. The token is on https://sketchfab.com/settings/password.";
 
 /// One line per downloadable model, in Sketchfab's relevance order.
 pub fn search(query: &str, limit: usize, has_token: bool) -> anyhow::Result<String> {

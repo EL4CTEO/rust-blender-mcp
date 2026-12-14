@@ -46,6 +46,18 @@ pub struct AssetKeys {
     pub polypizza: Option<String>,
 }
 
+impl AssetKeys {
+    /// These keys, with the ones saved from Blender filling the gaps. Read on
+    /// each use, so a key added in the panel works at once.
+    pub fn or_saved(&self) -> Self {
+        let saved = bmcp_proto::keys::load(&bmcp_proto::keys::file());
+        Self {
+            sketchfab: self.sketchfab.clone().or(saved.sketchfab),
+            polypizza: self.polypizza.clone().or(saved.polypizza),
+        }
+    }
+}
+
 impl std::fmt::Debug for AssetKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = |k: &Option<String>| if k.is_some() { "<redacted>" } else { "none" };
