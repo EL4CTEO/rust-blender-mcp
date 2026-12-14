@@ -1,1 +1,6 @@
-# unreleased
+# 0.5.6
+f095a738b02b9f9b54421121171d4bb30b67473fde124790204015bccef9bfa2  bmcp_bridge-linux-arm64.so
+c32463a156f3580502d8acddf629ea73935816bccfd1a867bd119aa02599a750  bmcp_bridge-linux-x64.so
+f0888a6e489ebc4ba1e9649ce4e81af25720adea7e6097bc3c4dae2b30b834f8  bmcp_bridge-macos-arm64.so
+20f42d1ab2fa059dc4ad4a5f4e8114edd87598a6b3eeed39f5891622085e8ce4  bmcp_bridge-macos-x64.so
+d1b58001d3d7643fde6aff0a93f29ce5872f714a4b8152343a824f3e322cf6a6  bmcp_bridge-windows-x64.pyd
