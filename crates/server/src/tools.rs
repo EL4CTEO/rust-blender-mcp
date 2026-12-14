@@ -1,7 +1,7 @@
 //! MCP tool surface. Each tool forwards a typed operation to the bridge and
 //! shapes the reply for the model.
 
-use crate::assets::{self, AssetKind};
+use crate::assets::{self, AssetKind, AssetSource};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
 use crate::sessions::{Sessions, discover, find_blender, routed, routed_pid};
@@ -80,7 +80,7 @@ pub struct SessionArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetsAction {
-    /// Find assets by words in their name, categories and tags.
+    /// Find assets by words (in their name, categories and tags on Poly Haven).
     Search,
     /// Download an asset and bring it into the scene.
     Import,
@@ -89,16 +89,22 @@ pub enum AssetsAction {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AssetsArgs {
     pub action: AssetsAction,
-    /// For search: which library to search (default texture).
+    /// Library: polyhaven (default; CC0 HDRIs, textures and models), sketchfab
+    /// (user-made models, licences vary) or polypizza (low-poly models). Give
+    /// the same source to import as to the search that found the id.
+    #[serde(default)]
+    pub source: Option<AssetSource>,
+    /// For a Poly Haven search: which kind of asset (default texture).
+    /// Sketchfab and Poly Pizza only have models.
     #[serde(default)]
     pub kind: Option<AssetKind>,
     /// For search: words to match, e.g. "brick wall" or "sunset".
     #[serde(default)]
     pub query: Option<String>,
-    /// For import: the asset id from a search.
+    /// For import: the asset id from a search (the first column).
     #[serde(default)]
     pub id: Option<String>,
-    /// For import: 1k, 2k, 4k or 8k. Default 2k (1k for models).
+    /// For a Poly Haven import: 1k, 2k, 4k or 8k. Default 2k (1k for models).
     #[serde(default)]
     pub resolution: Option<String>,
     /// For importing a texture: object that receives the new material.
@@ -239,7 +245,7 @@ impl BlenderServer {
                 FailKind::Internal => format!("Internal error: {}", f.message),
             })),
             Err(CallError::Transport(msg)) => Err(error_result(format!(
-                "Lost the connection to Blender: {msg}. Call again to reconnect."
+                "Lost the connection to Blender: {msg}. Call again to reconnect; if that Blender is gone, the next call says so."
             ))),
         }
     }
@@ -323,6 +329,22 @@ impl BlenderServer {
     }
 }
 
+/// Fields a render would silently leave unused.
+fn configure_only_fields(a: &RenderArgs) -> Vec<&'static str> {
+    [
+        ("percentage", a.percentage.is_some()),
+        ("adaptive_threshold", a.adaptive_threshold.is_some()),
+        ("max_bounces", a.max_bounces.is_some()),
+        ("film_transparent", a.film_transparent.is_some()),
+        ("view_transform", a.view_transform.is_some()),
+        ("exposure", a.exposure.is_some()),
+        ("settings", a.settings.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
 #[tool_router]
 impl BlenderServer {
     #[tool(
@@ -382,6 +404,15 @@ impl BlenderServer {
             if !stray.is_empty() {
                 return Ok(error_result(format!(
                     "{} only apply to action=post",
+                    stray.join(", ")
+                )));
+            }
+        }
+        if matches!(args.action, RenderAction::Run | RenderAction::Start) {
+            let stray = configure_only_fields(&args);
+            if !stray.is_empty() {
+                return Ok(error_result(format!(
+                    "{} only apply to action=configure: set them there, then render",
                     stray.join(", ")
                 )));
             }
@@ -453,7 +484,13 @@ impl BlenderServer {
                     }
                 }
                 // The editing Blender checks every argument and lists the cells.
-                let planned = routed(Some(instance), self.call(Op::Render(args.clone()))).await;
+                // The turn is kept until the checkpoint is sent, so that no
+                // later call changes the scene between the two.
+                let planned = crate::order::keeping_turn(routed(
+                    Some(instance),
+                    self.call(Op::Render(args.clone())),
+                ))
+                .await;
                 let mut plan = match planned {
                     Ok(reply) => reply.data.unwrap_or_default(),
                     Err(e) => return Ok(e),
@@ -695,7 +732,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Free CC0 assets from Poly Haven. search finds HDRIs, PBR textures or models; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene."
+        description = "Free assets from three libraries. source=polyhaven (default): CC0 HDRIs, PBR textures and models. source=sketchfab: a large catalogue of user-made models, each with its own licence (mostly Creative Commons; some forbid commercial use); search is open, import needs a Sketchfab API token. source=polypizza: low-poly models, CC0 or CC-BY; needs a Poly Pizza API key. search lists matches with their licence; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene at its author's scale (check its size with measure). The import reply gives the credit line when the licence asks for one."
     )]
     async fn assets(
         &self,
@@ -705,15 +742,32 @@ impl BlenderServer {
             |e: tokio::task::JoinError| McpError::internal_error(e.to_string(), None);
         match args.action {
             AssetsAction::Search => {
+                let source = args.source.unwrap_or_default();
+                if source != AssetSource::Polyhaven
+                    && args.kind.is_some_and(|k| k != AssetKind::Model)
+                {
+                    return Ok(error_result(format!(
+                        "{} only has models: leave kind out or give kind=model",
+                        source.name()
+                    )));
+                }
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
+                let keys = self.sessions.cfg.asset_keys.clone();
                 // Nothing goes to Blender: later calls need not wait for the web.
                 crate::order::let_next_go();
-                let found =
-                    tokio::task::spawn_blocking(move || assets::search(kind, &query, limit))
-                        .await
-                        .map_err(blocking_err)?;
+                let found = tokio::task::spawn_blocking(move || match source {
+                    AssetSource::Polyhaven => assets::search(kind, &query, limit),
+                    AssetSource::Sketchfab => {
+                        assets::sketchfab::search(&query, limit, keys.sketchfab.is_some())
+                    }
+                    AssetSource::Polypizza => {
+                        assets::polypizza::search(&query, limit, keys.polypizza.as_deref())
+                    }
+                })
+                .await
+                .map_err(blocking_err)?;
                 Ok(match found {
                     Ok(text) => text_result(text),
                     Err(e) => error_result(format!("{e:#}")),
@@ -734,10 +788,19 @@ impl BlenderServer {
                     ));
                 }
                 let (id2, res) = (id.clone(), args.resolution.clone());
+                let keys = self.sessions.cfg.asset_keys.clone();
                 let fetched =
-                    tokio::task::spawn_blocking(move || assets::fetch(&id2, res.as_deref()))
-                        .await
-                        .map_err(blocking_err)?;
+                    tokio::task::spawn_blocking(move || match args.source.unwrap_or_default() {
+                        AssetSource::Polyhaven => assets::fetch(&id2, res.as_deref()),
+                        AssetSource::Sketchfab => {
+                            assets::sketchfab::fetch(&id2, keys.sketchfab.as_deref())
+                        }
+                        AssetSource::Polypizza => {
+                            assets::polypizza::fetch(&id2, keys.polypizza.as_deref())
+                        }
+                    })
+                    .await
+                    .map_err(blocking_err)?;
                 let fetched = match fetched {
                     Ok(f) => f,
                     Err(e) => return Ok(error_result(format!("{e:#}"))),
@@ -777,11 +840,7 @@ impl BlenderServer {
                 };
                 Ok(match self.call(op).await {
                     Ok(mut reply) => {
-                        reply.text = format!(
-                            "Poly Haven {id} at {}.
-{}",
-                            fetched.resolution, reply.text
-                        );
+                        reply.text = format!("{}\n{}", fetched.summary, reply.text);
                         reply_to_result(reply)
                     }
                     Err(e) => e,

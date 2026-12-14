@@ -100,10 +100,22 @@ pub async fn in_turn<F: Future>(turn: Option<Arc<Turn>>, call: F) -> F::Output {
     }
 }
 
+tokio::task_local! {
+    static KEPT: ();
+}
+
+/// Runs a send that must not let the next call go: the same tool call sends
+/// again, and no other call may come between the two.
+pub async fn keeping_turn<F: Future>(send: F) -> F::Output {
+    KEPT.scope((), send).await
+}
+
 /// Lets the call after the running one go: it holds the writer to Blender, or
 /// has nothing to send. Does nothing outside a stamped call.
 pub fn let_next_go() {
-    let _ = CURRENT.try_with(|turn| turn.release());
+    if KEPT.try_with(|_| ()).is_err() {
+        let _ = CURRENT.try_with(|turn| turn.release());
+    }
 }
 
 /// A transport that stamps each tool call with its turn as it is read.
@@ -197,6 +209,21 @@ mod tests {
             .await
             .expect("the third call goes")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_turn_is_let_go_by_the_send_after_it() {
+        let order = Order::default();
+        let (first, second) = (order.stamp(), order.stamp());
+        let waiting = tokio::spawn(async move { second.wait().await });
+        in_turn(Some(first), async {
+            keeping_turn(async { let_next_go() }).await;
+            settle().await;
+            assert!(!waiting.is_finished(), "nothing may come between");
+            let_next_go();
+            waiting.await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -509,7 +509,7 @@ impl RenderJobs {
         a: &RenderArgs,
         plan: &Value,
     ) -> anyhow::Result<Value> {
-        let mut checkpoint_guard = CheckpointGuard(Some(checkpoint.clone()));
+        let checkpoint_guard = CheckpointGuard(Some(checkpoint.clone()));
         let blender = find_blender(blender_explicit)?;
         let module_dir = crate::sessions::runtime_bridge_dir()?;
         let output = PathBuf::from(a.output.as_deref().unwrap_or_default());
@@ -535,6 +535,9 @@ impl RenderJobs {
         let script = worker_script(&module_dir, &args_lit, &preview_lit)?;
 
         let mut cmd = tokio::process::Command::new(&blender);
+        for var in crate::assets::KEY_VARS {
+            cmd.env_remove(var);
+        }
         cmd.arg("--background");
         if factory_startup {
             cmd.arg("--factory-startup");
@@ -551,8 +554,8 @@ impl RenderJobs {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning background render worker {}", blender.display()))?;
-        // From here the supervisor task deletes the checkpoint when the worker ends.
-        checkpoint_guard.0 = None;
+        // From here the supervisor task owns the checkpoint: it is deleted when
+        // the worker ends, or when the task is dropped with the server.
         preview_guard.0 = None;
 
         let cells: Vec<Cell> = plan["cells"]
@@ -673,7 +676,7 @@ impl RenderJobs {
             if let Some(h) = t_err {
                 let _ = h.await;
             }
-            let _ = std::fs::remove_file(&checkpoint);
+            drop(checkpoint_guard);
 
             let mut map = jobs.jobs.lock().unwrap();
             if let Some(job) = map.get_mut(&job_id) {

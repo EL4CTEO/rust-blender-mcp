@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.6
+
+### New
+
+- `assets` takes a `source`: `polyhaven` (the default, as before), `sketchfab` or `polypizza`. Sketchfab search lists downloadable models with author, licence, face count, download size and animation; import downloads the .glb (or the glTF archive, unpacked safely) and needs a Sketchfab API token (`--sketchfab-token` or `BMCP_SKETCHFAB_TOKEN`). Poly Pizza search and import need an API key (`--polypizza-key` or `BMCP_POLYPIZZA_KEY`). Downloads are cached per model, and the import reply gives the credit line when the licence asks for one. Keys are redacted from debug output, sent only to their own service over HTTPS with redirects refused, and removed from the environment of the Blenders the server starts. Downloaded models are imported only when every file they refer to is embedded or inside their own folder.
+
+### Security
+
+- A server without the bridge next to it (`cargo install`) loads a downloaded bridge only if its SHA-256 matches the one pinned in the crate, and checks the cached copy every time. Releases now carry a `SHA256SUMS` file. A source build without pinned checksums asks you to build the bridge instead of downloading it (#46).
+
+### Changed
+
+- When the active Blender dies, calls fail until you choose another with `session action=use` or `launch`, instead of silently moving to whichever is left (possibly your own open window). A window you close and reopen is picked up as before.
+- `render action=run` and `start` refuse `percentage`, `adaptive_threshold`, `max_bounces`, `film_transparent`, `view_transform`, `exposure` and `settings`, which they used to ignore.
+- A `bake` that would replace an image in use by anything but an earlier bake of the same object is refused. Images baked by older versions count as in use.
+
+### Fixed
+
+- `measure action=islands` counts connected faces as one island, not one each (#45).
+- A headless `look` no longer leaves a `Render Result` behind for the next `undo` to spend itself on (#33).
+- `look` restores the output colour mode and depth and the view's colour look.
+- `file action=export verify_reimport=true` works with a single object in the scene and no longer changes the frame range, current frame or frame rate.
+- `object action=drop` moves a parent with its children and drops the lowest object first, so stacks rest on each other.
+- Moving an object to a collection keeps it in the rigid body world and constraint collections.
+- `object action=collection` with `unlink` or `exclude` and a mistyped name is an error, not a new collection.
+- `object action=duplicate` copies the changes made in edit mode.
+- `measure action=distance` also compares edge against edge, so crossing shapes report their real gap.
+- `measure action=camera_pick` looks through objects hidden from render.
+- `mesh_edit op=fill_holes` leaves the other normals alone; `op=delete_loose` works with a box `select`.
+- `uv method=audit` measures texel density by the area of Blender's triangles, so concave and warped faces read right.
+- `render action=start` can no longer pick up a change sent after it.
+- A render job's checkpoint is removed when the server stops during the job.
+- Two servers starting at once no longer collide while copying the bridge.
+- `BMCP_READ_ONLY=1`, `BMCP_FACTORY_STARTUP=1` and empty `BMCP_EXEC` or `BLENDER_PATH` no longer stop the server from starting.
+- A Poly Haven `resolution` such as `4K` is read as 4k; an unreadable one is an error instead of another size.
+
 ## 0.5.5
 
 ### New
