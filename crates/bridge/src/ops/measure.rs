@@ -935,6 +935,39 @@ fn describe_cast(
     })
 }
 
+/// Flood fill over shared edges: (faces, min, max) of every island of `obj`
+/// in world space, the largest first.
+const ISLANDS: &std::ffi::CStr = cr#"
+import bmesh
+bm = bmesh.new()
+try:
+    bm.from_object(obj, dg)
+    bm.transform(obj.matrix_world)
+    seen, out = set(), []
+    for start in bm.faces:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack, count = [start], 0
+        lo, hi = [1e30] * 3, [-1e30] * 3
+        while stack:
+            face = stack.pop()
+            count += 1
+            for vert in face.verts:
+                for k in range(3):
+                    lo[k] = min(lo[k], vert.co[k])
+                    hi[k] = max(hi[k], vert.co[k])
+            for edge in face.edges:
+                for linked in edge.link_faces:
+                    if linked not in seen:
+                        seen.add(linked)
+                        stack.append(linked)
+        out.append((count, lo, hi))
+    out.sort(key=lambda island: -island[0])
+finally:
+    bm.free()
+"#;
+
 fn islands(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     let objs = if a.objects.is_empty() {
         pick_targets(py, &[])?
@@ -957,27 +990,10 @@ fn islands(py: Python<'_>, a: &MeasureArgs) -> OpResult {
         let locals = PyDict::new(py);
         locals.set_item("obj", obj)?;
         locals.set_item("dg", &dg)?;
-        let summary: Vec<(usize, Vec<f64>, Vec<f64>)> = py
-            .eval(
-                c"(lambda bm, mw: (
-                    bm.from_object(obj, dg),
-                    bm.transform(mw),
-                    bm.faces.ensure_lookup_table(),
-                    (lambda seen, out: (
-                        [
-                            (lambda stack, fcnt, mn, mx: (
-                                [stack.extend([nf for e in f.edges for nf in e.link_faces if nf.index not in seen]) for f in iter(lambda: stack.pop() if stack else None, None) if not (f.index in seen or seen.add(f.index) or (fcnt.__setitem__(0, fcnt[0]+1), [mn.__setitem__(k, min(mn[k], v.co[k])) or mx.__setitem__(k, max(mx[k], v.co[k])) for v in f.verts for k in range(3)]))],
-                                out.append((fcnt[0], mn, mx))
-                            ))([f0], [0], [1e30,1e30,1e30], [-1e30,-1e30,-1e30])
-                            for f0 in bm.faces if f0.index not in seen
-                        ],
-                        bm.free(),
-                        sorted(out, key=lambda x: -x[0])
-                    )[2])(set(), [])
-                )[3])(__import__('bmesh').new(), obj.matrix_world)",
-                Some(&locals),
-                None,
-            )?
+        py.run(ISLANDS, Some(&locals), None)?;
+        let summary: Vec<(usize, Vec<f64>, Vec<f64>)> = locals
+            .get_item("out")?
+            .ok_or_else(|| invalid("islands produced no result"))?
             .extract()?;
         lines.push(format!("{name}: {} island(s)", summary.len()));
         for (idx, (faces, mn, mx)) in summary.iter().take(25).enumerate() {

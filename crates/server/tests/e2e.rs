@@ -846,6 +846,13 @@ fn measure_islands_nearest_material_raycast_and_camera_pick() {
         json!({"action": "islands", "objects": ["TwoIslands"]}),
     );
     assert!(isl.text.contains("2 island(s)"), "{}", isl.text);
+    // Connected faces are one island, not one each (issue 45).
+    let isl = mcp.ok("measure", json!({"action": "islands", "objects": ["Cube"]}));
+    assert!(
+        isl.text.contains("Cube: 1 island(s)") && isl.text.contains("6 face(s)"),
+        "{}",
+        isl.text
+    );
 
     mcp.ok("session", json!({"action": "close"}));
 }
@@ -6462,6 +6469,45 @@ fn undo_after_look_undoes_the_edit() {
         undone.text
     );
     assert!(undone.text.contains("Undid 1 of 1"), "{}", undone.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Issue 33 with the scene it was reported in: no Render Result yet. The
+/// headless look must not add one, and undo must revert the edit, also after
+/// `stage` and a rendered look.
+#[test]
+#[ignore = "needs Blender installed"]
+fn headless_look_leaves_no_render_result_for_undo() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "rr = D.images.get('Render Result')\nif rr: D.images.remove(rr)"}),
+    );
+    for (x, shading) in [(3, "material"), (5, "rendered")] {
+        mcp.ok(
+            "object",
+            json!({"action": "transform", "objects": ["Cube"], "location": [x, 0, 0]}),
+        );
+        mcp.ok(
+            "look",
+            json!({"view": "angles", "targets": ["Cube"], "shading": shading, "size": 128, "angles": ["front", "iso"]}),
+        );
+        let left = mcp.ok(
+            "exec",
+            json!({"code": "'Render Result' in D.images", "read_only": true}),
+        );
+        assert!(left.text.contains("False"), "{shading}: {}", left.text);
+        let undone = mcp.ok("undo", json!({}));
+        assert!(
+            undone.text.contains("Cube: location") && !undone.text.contains("Render Result"),
+            "{shading}: {}",
+            undone.text
+        );
+    }
     mcp.ok("session", json!({"action": "close"}));
 }
 

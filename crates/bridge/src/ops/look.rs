@@ -236,6 +236,7 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     let scene = bpy.path("context.scene")?;
     let mut scratch = Scratch::default();
     let frame0 = scene.i("frame_current")?;
+    let had_render_result = render_result(&bpy)?.is_some();
     let ov = ctx::enter(py)?;
     let result = shoot(py, a, &scene, &mut scratch);
     let Scratch {
@@ -267,8 +268,22 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     if scene.i("frame_current").unwrap_or(frame0) != frame0 {
         let _ = scene.call_method1("frame_set", (frame0,));
     }
+    // A headless capture renders, which adds a `Render Result` image that the
+    // next `undo` would report as a change of its own (issue 33).
+    if !had_render_result && let Ok(Some(image)) = render_result(&bpy) {
+        let _ = bpy
+            .path("data.images")
+            .and_then(|images| images.call_method1("remove", (image,)));
+    }
     ov.exit();
     result
+}
+
+fn render_result<'py>(bpy: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+    let image = bpy
+        .path("data.images")?
+        .call_method1("get", ("Render Result",))?;
+    Ok((!image.is_none()).then_some(image))
 }
 
 const WIRE: &str = "_bmcp_wire";
