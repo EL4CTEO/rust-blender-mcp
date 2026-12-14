@@ -55,6 +55,8 @@ jobs:
           pattern: assets-*
           path: assets
           merge-multiple: true
+      - name: checksums
+        run: cd assets && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .
       - name: notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"

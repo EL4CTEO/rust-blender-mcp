@@ -9,7 +9,7 @@ description = "MCP server for Blender in Rust: 21 typed tools over a native brid
 readme = "../../README.md"
 keywords = ["blender", "mcp", "3d", "ai", "claude"]
 categories = ["command-line-utilities", "graphics", "development-tools"]
-include = ["src/**", "extension/**", "tests/**", "Cargo.toml"]
+include = ["src/**", "extension/**", "tests/**", "Cargo.toml", "build.rs"]
 
 [[bin]]
 name = "rust-blender-mcp"
