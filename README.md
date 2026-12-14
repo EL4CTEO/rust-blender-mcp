@@ -39,6 +39,8 @@ rust-blender-mcp install                   # adds the extension to Blender
 claude mcp add --scope user blender -- rust-blender-mcp
 ```
 
+`cargo install` builds the server only: on first use it downloads the bridge of the same version from the GitHub release and loads it only if its SHA-256 matches.
+
 Any other client: `{"mcpServers": {"blender": {"command": "rust-blender-mcp"}}}`.
 
 Open Blender and ask for something. `rust-blender-mcp doctor` checks the whole chain.
