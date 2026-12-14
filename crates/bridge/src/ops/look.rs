@@ -357,6 +357,8 @@ pub(crate) fn shading_name(s: Shading) -> &'static str {
 /// Shows stored colours as they are, not through the scene's film look.
 fn true_colors<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<()> {
     let view = scene.g("view_settings")?;
+    // A look is only valid under some view transforms: restore it after them.
+    let _ = saved.remember(&view, "look");
     saved.try_set(&view, "view_transform", "Standard");
     saved.try_set(&view, "look", "None");
     saved.try_set(&view, "exposure", 0.0);
@@ -667,6 +669,11 @@ fn shoot<'py>(
     let image = render.g("image_settings")?;
     let shading = scene.path("display.shading")?;
 
+    // The format setters change these too: remember them first, so that they
+    // are restored last.
+    for attr in ["color_mode", "color_depth"] {
+        let _ = saved.remember(&image, attr);
+    }
     saved.try_set(&image, "media_type", "IMAGE");
     // Stored images keep their alpha, so they go out as PNG. Views of the
     // scene are opaque: JPEG is what the client receives anyway, and Blender
@@ -1499,11 +1506,7 @@ fn show_images<'py>(
         .iter()
         .any(|t| t == "Render Result" || t == "Viewer Node")
     {
-        let view = scene.g("view_settings")?;
-        saved.try_set(&view, "view_transform", "Standard");
-        saved.try_set(&view, "look", "None");
-        saved.try_set(&view, "exposure", 0.0);
-        saved.try_set(&view, "gamma", 1.0);
+        true_colors(scene, saved)?;
     }
     let png_s = png.to_string_lossy().replace('\\', "/");
     let mut blobs = Vec::new();
