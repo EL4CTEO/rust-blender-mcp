@@ -535,6 +535,9 @@ impl RenderJobs {
         let script = worker_script(&module_dir, &args_lit, &preview_lit)?;
 
         let mut cmd = tokio::process::Command::new(&blender);
+        for var in crate::assets::KEY_VARS {
+            cmd.env_remove(var);
+        }
         cmd.arg("--background");
         if factory_startup {
             cmd.arg("--factory-startup");
