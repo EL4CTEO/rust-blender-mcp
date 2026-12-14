@@ -82,6 +82,13 @@ pub fn discover() -> Vec<InstanceFile> {
     found
 }
 
+/// Whether `next` may replace the active instance `lost` without being asked:
+/// the same process again, or the user's window closed and opened again.
+fn takes_over(lost: &InstanceFile, next: &InstanceFile) -> bool {
+    next.pid == lost.pid
+        || (!lost.headless && !next.headless && next.started_unix > lost.started_unix)
+}
+
 fn forget(info: &InstanceFile) {
     let _ = std::fs::remove_file(instances_dir().join(format!("{}.json", info.pid)));
 }
@@ -457,7 +464,9 @@ impl Sessions {
         if let Some(c) = active.as_ref().filter(|c| !c.is_closed()) {
             return Ok(c.clone());
         }
-        *active = None;
+        // A closed client stays here until another instance is chosen: it
+        // remembers which Blender the calls so far were meant for.
+        let lost = active.as_ref().map(|c| c.info.clone());
         if let Some(r) = &self.cfg.remote {
             let client = self.connect_remote(r).await?;
             *active = Some(client.clone());
@@ -465,7 +474,9 @@ impl Sessions {
         }
         let mut last_err = None;
         for info in discover() {
-            if self.cfg.pid.is_some_and(|p| p != info.pid) {
+            if self.cfg.pid.is_some_and(|p| p != info.pid)
+                || lost.as_ref().is_some_and(|l| !takes_over(l, &info))
+            {
                 continue;
             }
             match self.held(info.clone()).await {
@@ -487,6 +498,14 @@ impl Sessions {
                     last_err = Some(e);
                 }
             }
+        }
+        if let Some(lost) = lost {
+            bail!(
+                "Blender pid {}, the active instance, is gone. Calls do not move to another \
+                 Blender on their own: choose one with session action=use (action=list shows \
+                 them) or start one with action=launch.",
+                lost.pid
+            );
         }
         match last_err {
             Some(e) => Err(anyhow!("no reachable Blender instance ({e:#}).")),

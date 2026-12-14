@@ -245,7 +245,7 @@ impl BlenderServer {
                 FailKind::Internal => format!("Internal error: {}", f.message),
             })),
             Err(CallError::Transport(msg)) => Err(error_result(format!(
-                "Lost the connection to Blender: {msg}. Call again to reconnect."
+                "Lost the connection to Blender: {msg}. Call again to reconnect; if that Blender is gone, the next call says so."
             ))),
         }
     }
@@ -329,6 +329,22 @@ impl BlenderServer {
     }
 }
 
+/// Fields a render would silently leave unused.
+fn configure_only_fields(a: &RenderArgs) -> Vec<&'static str> {
+    [
+        ("percentage", a.percentage.is_some()),
+        ("adaptive_threshold", a.adaptive_threshold.is_some()),
+        ("max_bounces", a.max_bounces.is_some()),
+        ("film_transparent", a.film_transparent.is_some()),
+        ("view_transform", a.view_transform.is_some()),
+        ("exposure", a.exposure.is_some()),
+        ("settings", a.settings.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
 #[tool_router]
 impl BlenderServer {
     #[tool(
@@ -388,6 +404,15 @@ impl BlenderServer {
             if !stray.is_empty() {
                 return Ok(error_result(format!(
                     "{} only apply to action=post",
+                    stray.join(", ")
+                )));
+            }
+        }
+        if matches!(args.action, RenderAction::Run | RenderAction::Start) {
+            let stray = configure_only_fields(&args);
+            if !stray.is_empty() {
+                return Ok(error_result(format!(
+                    "{} only apply to action=configure: set them there, then render",
                     stray.join(", ")
                 )));
             }
@@ -459,7 +484,13 @@ impl BlenderServer {
                     }
                 }
                 // The editing Blender checks every argument and lists the cells.
-                let planned = routed(Some(instance), self.call(Op::Render(args.clone()))).await;
+                // The turn is kept until the checkpoint is sent, so that no
+                // later call changes the scene between the two.
+                let planned = crate::order::keeping_turn(routed(
+                    Some(instance),
+                    self.call(Op::Render(args.clone())),
+                ))
+                .await;
                 let mut plan = match planned {
                     Ok(reply) => reply.data.unwrap_or_default(),
                     Err(e) => return Ok(e),

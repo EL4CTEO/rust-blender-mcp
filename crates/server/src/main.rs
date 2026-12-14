@@ -38,20 +38,38 @@ struct Opts {
         long = "exec",
         env = "BMCP_EXEC",
         default_value = "guarded",
-        global = true
+        global = true,
+        value_parser = exec_policy
     )]
     exec: ExecPolicy,
     /// Refuse every operation that changes the scene or writes files.
-    #[arg(long, env = "BMCP_READ_ONLY", global = true)]
+    #[arg(
+        long,
+        env = "BMCP_READ_ONLY",
+        global = true,
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     read_only: bool,
     /// Path to the Blender executable used when launching instances.
-    #[arg(long, env = "BLENDER_PATH", global = true)]
-    blender: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "BLENDER_PATH",
+        global = true,
+        value_parser = clap::builder::OsStringValueParser::new()
+    )]
+    blender: Option<std::ffi::OsString>,
     /// Only talk to the Blender process with this pid.
     #[arg(long, global = true)]
     pid: Option<u32>,
     /// Start launched Blender instances with --factory-startup (skips user addons and startup file).
-    #[arg(long, env = "BMCP_FACTORY_STARTUP", global = true)]
+    #[arg(
+        long,
+        env = "BMCP_FACTORY_STARTUP",
+        global = true,
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     factory_startup: bool,
     /// Talk to a Blender bridge over TCP (host:port) instead of local
     /// instances, e.g. across the LAN or through an SSH tunnel. The bridge
@@ -119,6 +137,15 @@ enum Command {
     },
 }
 
+/// An empty BMCP_EXEC is an unset one.
+fn exec_policy(value: &str) -> Result<ExecPolicy, String> {
+    if value.trim().is_empty() {
+        Ok(ExecPolicy::Guarded)
+    } else {
+        value.parse()
+    }
+}
+
 fn nonblank(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.trim().is_empty())
 }
@@ -126,7 +153,14 @@ fn nonblank(value: &Option<String>) -> Option<String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let remote = match (cli.opts.connect.clone(), cli.opts.token.clone()) {
+    // MCP client configs often set a variable to "" to mean unset.
+    let blender = cli
+        .opts
+        .blender
+        .clone()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let remote = match (nonblank(&cli.opts.connect), cli.opts.token.clone()) {
         (Some(addr), Some(token)) if !token.is_empty() => Some(Remote { addr, token }),
         (Some(_), _) => anyhow::bail!(
             "--connect needs --token (or BMCP_TOKEN): the token field of the remote bridge's instance file"
@@ -136,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config {
         policy: cli.opts.exec,
         read_only: cli.opts.read_only,
-        blender: cli.opts.blender.clone(),
+        blender: blender.clone(),
         pid: cli.opts.pid,
         factory_startup: cli.opts.factory_startup,
         remote,
@@ -154,9 +188,9 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             service.waiting().await?;
         }
-        Command::Install { zip } => setup::install(cli.opts.blender.as_deref(), zip)?,
-        Command::Uninstall => setup::uninstall(cli.opts.blender.as_deref())?,
-        Command::Doctor => setup::doctor(cli.opts.blender.as_deref(), cli.opts.exec).await?,
+        Command::Install { zip } => setup::install(blender.as_deref(), zip)?,
+        Command::Uninstall => setup::uninstall(blender.as_deref())?,
+        Command::Doctor => setup::doctor(blender.as_deref(), cli.opts.exec).await?,
         Command::Launch { file } => {
             let client = sessions.launch(false, file.as_deref(), false).await?;
             println!(

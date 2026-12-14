@@ -433,17 +433,23 @@ pub fn search(kind: AssetKind, query: &str, limit: usize) -> anyhow::Result<Stri
     Ok(out.join("\n"))
 }
 
+/// "4k" or "4K" as 4; anything else is not a resolution.
+fn kilo(text: &str) -> Option<i64> {
+    let n = text.strip_suffix(['k', 'K'])?.parse().ok()?;
+    (1..=32).contains(&n).then_some(n)
+}
+
 /// Picks the requested resolution, or the closest one the asset offers.
 fn pick_resolution<'a>(
     levels: &'a serde_json::Map<String, Value>,
     wanted: &str,
 ) -> Option<(&'a String, &'a Value)> {
-    let size = |k: &str| k.trim_end_matches('k').parse::<i64>().ok();
-    let want = size(wanted).unwrap_or(2);
+    let want = kilo(wanted)?;
     levels
         .iter()
-        .filter(|(k, _)| size(k).is_some())
-        .min_by_key(|(k, _)| (size(k).unwrap() - want).abs())
+        .filter_map(|level| Some((kilo(level.0)?, level)))
+        .min_by_key(|(size, _)| (size - want).abs())
+        .map(|(_, level)| level)
 }
 
 pub struct Fetched {
@@ -465,6 +471,11 @@ pub fn fetch(id: &str, wanted: Option<&str>) -> anyhow::Result<Fetched> {
         .and_then(|t| t.as_i64())
         .and_then(AssetKind::from_type)
         .ok_or_else(|| anyhow!("no Poly Haven asset with id '{id}'; search first"))?;
+    if let Some(text) = wanted
+        && kilo(text).is_none()
+    {
+        bail!("'{text}' is not a resolution: give 1k, 2k, 4k or 8k");
+    }
     let files = get_json(&format!("{API}/files/{id}"))?;
     let root = app_dir().join("assets").join("polyhaven").join(id);
     let url_size = |v: &Value| -> Option<(String, Option<u64>)> {
@@ -730,5 +741,15 @@ mod tests {
             shown.contains("<redacted>") && shown.contains("none"),
             "{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_resolution_is_read_in_either_case_and_nothing_else_is_one() {
+    assert_eq!(kilo("4k"), Some(4));
+    assert_eq!(kilo("8K"), Some(8));
+    for bad in ["4096", "high", "k", "0k", "-1k", ""] {
+        assert_eq!(kilo(bad), None, "{bad}");
     }
 }
