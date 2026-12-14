@@ -274,22 +274,39 @@ fn clear(py: Python<'_>, a: &AnimateArgs) -> OpResult {
             )))
         }
         None => {
-            target.call_method0("animation_data_clear").map_err(|e| {
-                invalid(format!(
-                    "{} cannot hold animation: {}",
-                    fmt_value(&target),
-                    describe(py, &e)
-                ))
-            })?;
-            // Keys on an object's data (light energy, camera lens, shape keys)
-            // live on the data block, not on the object.
-            if let Some(data) = target.opt("data")?
-                && data.hasattr("animation_data_clear")?
+            if !target.hasattr("animation_data")? {
+                return Err(invalid(format!(
+                    "{} cannot hold animation",
+                    fmt_value(&target)
+                )));
+            }
+            // Keys also live on an object's data and on shape keys.
+            let mut blocks = vec![target.clone()];
+            if target.hasattr("data")?
+                && let Some(data) = target.opt("data")?
             {
-                data.call_method0("animation_data_clear")?;
+                blocks.push(data);
+            }
+            for i in 0..blocks.len() {
+                if blocks[i].hasattr("shape_keys")?
+                    && let Some(keys) = blocks[i].opt("shape_keys")?
+                {
+                    blocks.push(keys);
+                }
+            }
+            for block in blocks {
+                if block.hasattr("animation_data")?
+                    && let Some(anim) = block.opt("animation_data")?
+                {
+                    anim.setattr("action", py.None())?;
+                    let tracks = anim.g("nla_tracks")?;
+                    for track in tracks.each()? {
+                        tracks.call_method1("remove", (track,))?;
+                    }
+                }
             }
             Ok(Reply::text(format!(
-                "Removed all animation from {}.",
+                "Removed all animation from {}. Drivers are kept.",
                 fmt_value(&target)
             )))
         }

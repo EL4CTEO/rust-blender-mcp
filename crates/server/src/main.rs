@@ -206,7 +206,11 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         Command::Instances => {
-            for i in sessions::discover() {
+            let found = sessions::discover();
+            if found.is_empty() {
+                println!("No Blender instance is running.");
+            }
+            for i in found {
                 println!(
                     "pid {} | Blender {} | {} | pipe {}{}",
                     i.pid,

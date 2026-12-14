@@ -189,6 +189,7 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
             text,
             data: Some(json!({
                 "engine": p.engine,
+                "blender": bpy.getattr("app")?.getattr("binary_path")?.extract::<String>()?,
                 "cells": cells,
                 "output_dir": p.dir,
                 "output": p.output,

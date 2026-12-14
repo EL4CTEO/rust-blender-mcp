@@ -313,6 +313,20 @@ pub fn apply_viewpoint<'py>(
             saved.remember(&dof, key)?;
         }
     }
+    // Keys and constraints would move the camera away from the saved view.
+    for holder in [Some(cam.clone()), cam.opt("data")?].into_iter().flatten() {
+        if let Some(anim) = holder.opt("animation_data")?
+            && anim.opt("action")?.is_some()
+        {
+            if anim.hasattr("action_slot")? {
+                saved.remember(&anim, "action_slot")?;
+            }
+            saved.set(&anim, "action", py.None())?;
+        }
+    }
+    for constraint in cam.g("constraints")?.each()? {
+        saved.set(&constraint, "mute", true)?;
+    }
     let render = scene.g("render")?;
     for key in ["resolution_x", "resolution_y", "resolution_percentage"] {
         saved.remember(&render, key)?;
