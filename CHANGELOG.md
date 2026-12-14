@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.7
+
+### New
+
+- The MCP panel in Blender has a Model Libraries section to add, change or remove the Sketchfab and Poly Pizza keys. They are saved in a file only your user can read, not in Blender preferences or `.blend` files, and work at once. Environment variables and options still take priority.
+
+### Changed
+
+- A simpler panel: a plain connection status, with the process ID, version and setup guide under Details.
+
+### Fixed
+
+- An argument a tool does not have is an error that lists the ones it takes, instead of being ignored (so `undo {"action":"redo"}` no longer undoes). The same goes for batch steps, and a value that should be a list says so.
+- An atomic batch refuses `file save` anywhere but last: a rollback cannot undo a file on disk.
+- `object action=collection` reads the top-level `mode`.
+- `animate action=camera_path` follows a curve that already existed, and refuses a parented camera instead of misplacing it.
+- Saved viewpoints render as saved even when the camera is animated.
+- `material` textures `replace` and `unpack` no longer throw away painted or packed pixels without `discard_changes`.
+- `animate action=clear` keeps drivers and clears shape key animation.
+- Blender 4.5: `animate action=clear` with a `path` no longer deletes the keys of another object that shares the action.
+- Blender 4.2 and 4.5: `render` accepts EEVEE under any of its names.
+- Blender 4.2: the temporary light groups of a render are removed afterwards.
+- `file relink` and `purge` mark the file as changed and can be undone.
+- `stage` switches the transparent background off with the shadow catcher, and `lighting=sun` keeps a sky or HDRI world.
+- Clearer errors for a missing export path, a bare object name in `inspect` or `set`, and an unknown object type; `doctor` notices a disabled extension.
+- A call that names an `instance` no longer waits behind a Blender being launched or calls for other instances.
+- `render action=start` renders with the Blender that is editing the scene, not whichever install is found first. `--blender` and `BLENDER_PATH` still win.
+
 ## 0.5.6
 
 ### New

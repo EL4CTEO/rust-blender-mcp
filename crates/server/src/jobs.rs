@@ -510,7 +510,13 @@ impl RenderJobs {
         plan: &Value,
     ) -> anyhow::Result<Value> {
         let checkpoint_guard = CheckpointGuard(Some(checkpoint.clone()));
-        let blender = find_blender(blender_explicit)?;
+        // The Blender that wrote the checkpoint renders it, unless one was
+        // given: an older one might not read the file.
+        let editing = plan["blender"].as_str().map(PathBuf::from);
+        let blender = match editing.filter(|p| blender_explicit.is_none() && p.is_file()) {
+            Some(path) => path,
+            None => find_blender(blender_explicit)?,
+        };
         let module_dir = crate::sessions::runtime_bridge_dir()?;
         let output = PathBuf::from(a.output.as_deref().unwrap_or_default());
         let output_dir = plan["output_dir"].as_str().map(String::from);

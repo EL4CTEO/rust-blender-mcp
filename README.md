@@ -41,6 +41,8 @@ claude mcp add --scope user blender -- rust-blender-mcp
 
 `cargo install` builds the server only: on first use it downloads the bridge of the same version from the GitHub release and loads it only if its SHA-256 matches.
 
+Sketchfab and Poly Pizza need your own key: add it in Blender under **MCP > Model Libraries** (sidebar, **N**). Poly Haven needs none.
+
 Any other client: `{"mcpServers": {"blender": {"command": "rust-blender-mcp"}}}`.
 
 Open Blender and ask for something. `rust-blender-mcp doctor` checks the whole chain.

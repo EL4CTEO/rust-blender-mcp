@@ -16,7 +16,7 @@ const PAGE: usize = 32;
 const MAX_PAGES: usize = 4;
 /// Poly Pizza's file host, which also expects the key.
 const CDN: &str = "static.poly.pizza";
-pub const KEY_HELP: &str = "Set BMCP_POLYPIZZA_KEY (or --polypizza-key) to an API key from https://poly.pizza/settings/api.";
+pub const KEY_HELP: &str = "Add it in Blender (sidebar N > MCP > Model Libraries) or set BMCP_POLYPIZZA_KEY. Keys come from https://poly.pizza/settings/api.";
 
 fn get(url: &str, key: Option<&str>) -> anyhow::Result<Value> {
     let key = key.ok_or_else(|| anyhow!("Poly Pizza needs an API key. {KEY_HELP}"))?;

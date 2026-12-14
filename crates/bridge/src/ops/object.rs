@@ -1388,6 +1388,7 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                 .options
                 .get("mode")
                 .and_then(|v| v.as_str())
+                .or(a.mode.as_deref())
                 .unwrap_or("move")
                 .to_lowercase();
             if matches!(mode.as_str(), "create" | "rename" | "reparent" | "flags") {

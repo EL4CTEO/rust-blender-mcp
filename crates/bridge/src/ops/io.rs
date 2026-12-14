@@ -438,13 +438,16 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let unit: f64 = scene.path("unit_settings.scale_length")?.extract()?;
+    if a.path.trim().is_empty() {
+        return Err(invalid("export needs path, e.g. C:/out/model.glb"));
+    }
     let ext = extension(&a.path);
     let (preset_kw, preset_name) = match a.preset {
         Some(p) => {
             let (want, kw) = preset(p, unit);
             if ext != want {
                 return Err(invalid(format!(
-                    "the {p:?} preset writes .{want}; change the path extension from .{ext}"
+                    "the {p:?} preset writes .{want}: end the path with .{want}"
                 )));
             }
             (kw, format!(" with the {p:?} preset"))

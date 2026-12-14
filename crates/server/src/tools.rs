@@ -26,7 +26,7 @@ use rmcp::{
     tool_router,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -197,6 +197,40 @@ impl BlenderServer {
         }
     }
 
+    /// Refuses what serde would drop without a word (a misspelt argument) or
+    /// report without naming it (a wrong type), for a call and its steps.
+    fn check_arguments(&self, tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+        let schema = |name: &str| self.tool_router.get(name).map(|t| t.input_schema.clone());
+        let Some(own) = schema(tool) else {
+            return Ok(());
+        };
+        check_against(tool, &own, args)?;
+        let steps = (tool == "batch")
+            .then(|| args.get("steps")?.as_array())
+            .flatten();
+        for (i, step) in steps.into_iter().flatten().enumerate() {
+            let Some(op) = step.get("op").and_then(Value::as_str) else {
+                return Err(format!(
+                    "steps[{i}] needs 'op', the tool it calls: {{\"op\":\"object\",\"args\":{{...}}}}"
+                ));
+            };
+            if let Some(extra) = step.as_object().and_then(|s| {
+                s.keys()
+                    .find(|k| !["op", "args", "id"].contains(&k.as_str()))
+            }) {
+                return Err(format!(
+                    "steps[{i}]: unknown key '{extra}'; the tool's arguments go inside args"
+                ));
+            }
+            if let (Some(known), Some(args)) =
+                (schema(op), step.get("args").and_then(Value::as_object))
+            {
+                check_against(op, &known, args).map_err(|m| format!("steps[{i}]: {m}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs one operation on the active instance. The error is the tool
     /// result to hand back as it is.
     #[allow(
@@ -209,13 +243,17 @@ impl BlenderServer {
 
     /// The reply when no Blender can be reached, with what to do about it.
     fn no_blender(&self, e: anyhow::Error) -> CallToolResult {
-        error_result(if self.sessions.cfg.remote.is_some() {
+        let message = format!("{e:#}");
+        error_result(if message.contains("session action=use") {
+            // Already says what to do.
+            message
+        } else if self.sessions.cfg.remote.is_some() {
             format!(
                 "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
             )
         } else {
             format!(
-                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled (rust-blender-mcp install adds it), or call the session tool with action=launch."
             )
         })
     }
@@ -327,6 +365,39 @@ impl BlenderServer {
             Err(e) => e,
         })
     }
+}
+
+/// The arguments against the tool's own schema.
+fn check_against(
+    tool: &str,
+    schema: &Map<String, Value>,
+    args: &Map<String, Value>,
+) -> Result<(), String> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (name, value) in args {
+        if value.is_null() || name == "instance" {
+            continue;
+        }
+        let Some(property) = properties.get(name) else {
+            let accepted: Vec<&str> = properties.keys().map(String::as_str).collect();
+            return Err(format!(
+                "{tool} has no argument '{name}'. It takes: {}",
+                accepted.join(", ")
+            ));
+        };
+        let kind = property.get("type");
+        let is_array = kind.is_some_and(|t| {
+            t == "array"
+                || t.as_array()
+                    .is_some_and(|all| all.iter().all(|t| t == "array" || t == "null"))
+        });
+        if is_array && !value.is_array() {
+            return Err(format!("{tool}: '{name}' must be a list, e.g. [{value}]"));
+        }
+    }
+    Ok(())
 }
 
 /// Fields a render would silently leave unused.
@@ -754,7 +825,7 @@ impl BlenderServer {
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
-                let keys = self.sessions.cfg.asset_keys.clone();
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 // Nothing goes to Blender: later calls need not wait for the web.
                 crate::order::let_next_go();
                 let found = tokio::task::spawn_blocking(move || match source {
@@ -788,7 +859,7 @@ impl BlenderServer {
                     ));
                 }
                 let (id2, res) = (id.clone(), args.resolution.clone());
-                let keys = self.sessions.cfg.asset_keys.clone();
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 let fetched =
                     tokio::task::spawn_blocking(move || match args.source.unwrap_or_default() {
                         AssetSource::Polyhaven => assets::fetch(&id2, res.as_deref()),
@@ -1201,6 +1272,11 @@ impl ServerHandler for BlenderServer {
             )
             .into());
         };
+        if let Some(args) = &request.arguments
+            && let Err(message) = self.check_arguments(&request.name, args)
+        {
+            return Ok(error_result(format!("Invalid arguments: {message}")).into());
+        }
         let cancelled = context.ct.clone();
         let turn = context.extensions.remove::<Arc<crate::order::Turn>>();
         let call = ToolCallContext::new(self, request, context);
