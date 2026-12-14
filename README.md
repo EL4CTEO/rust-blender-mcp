@@ -9,6 +9,10 @@
 <p align="center"><b>Blender MCP, in Rust. 30x faster tool calls.</b></p>
 
 <p align="center">
+  <a href="https://trendshift.io/repositories/396745" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/396745/daily?language=Rust" alt="EL4CTEO/rust-blender-mcp: #4 Rust repository of the day on Trendshift" width="250" height="55"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml"><img src="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
   <a href="https://crates.io/crates/rust-blender-mcp"><img src="https://img.shields.io/crates/v/rust-blender-mcp?color=ce412b" alt="crates.io"></a>
   <a href="https://www.npmjs.com/package/@el4cteo/rust-blender-mcp"><img src="https://img.shields.io/npm/v/%40el4cteo%2Frust-blender-mcp?color=ce412b" alt="npm"></a>
