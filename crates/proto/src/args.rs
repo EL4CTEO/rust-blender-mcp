@@ -1512,7 +1512,7 @@ pub struct MeshSelect {
     pub domain: Option<String>,
     /// Element indices in that domain.
     #[serde(default)]
-    pub indices: Vec<usize>,
+    pub indices: Option<Vec<usize>>,
     /// Faces with this material (name or slot number); edges and vertices
     /// that touch such a face.
     #[serde(default)]
