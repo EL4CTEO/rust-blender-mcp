@@ -7889,6 +7889,6 @@ fn indexed_key_preserves_other_components() {
     }
     let result = mcp.ok("animate", json!({"action":"get","target":"object:Cube"}));
     mcp.ok("session", json!({"action":"close"}));
-    has(&result, "location[1]: 1 key(s) 7:3 (CONSTANT)");
-    has(&result, "location[0]: 1 key(s) 7:3 (LINEAR)");
+    assert!(result.text.contains("location[1]: 1 key(s) 7:3 (CONSTANT)"));
+    assert!(result.text.contains("location[0]: 1 key(s) 7:3 (LINEAR)"));
 }
