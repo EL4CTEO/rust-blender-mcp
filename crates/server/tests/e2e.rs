@@ -185,6 +185,40 @@ fn render_reports_the_written_file_and_cropped_preview() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn animation_actions_and_key_values() {
+    let mut m = Mcp::start_with(&["--factory-startup"]);
+    m.ok("session", json!({"action":"launch","headless":true}));
+    m.ok("exec",json!({"code":"o=D.objects['Cube']\no.shape_key_add(name='Basis')\nk=o.shape_key_add(name='Smile')\nk.keyframe_insert('value',frame=7)"}));
+    let get = json!({"action":"get","target":"object:Cube"});
+    assert!(m.ok("animate", get.clone()).text.contains("Smile"));
+    let bad=m.call("animate",json!({"action":"key","target":"object:Cube","keys":[{"path":"location","index":0,"frame":7,"value":[3,4,5]}]}));
+    assert!(bad.error);
+    m.ok(
+        "exec",
+        json!({"code":"assert tuple(D.objects['Cube'].location)==(0,0,0)"}),
+    );
+    let key = |name: &str, frame: f64, value: i32, mode: &str| json!({"action":"key","target":format!("object:{name}"),"keys":[{"path":"location","index":0,"frame":frame,"value":value}],"interpolation":mode});
+    let far = m.ok("animate", key("Cube", 100000.1, 3, "CONSTANT"));
+    assert!(far.text.contains("(CONSTANT)"), "{}", far.text);
+    let mixed = m.ok("animate", key("Cube", 1.0, 2, "LINEAR"));
+    assert!(mixed.text.contains("(MIXED)"), "{}", mixed.text);
+    m.ok(
+        "object",
+        json!({"action":"duplicate","objects":["Cube"],"linked":false,"name":"Copy"}),
+    );
+    m.ok("animate", key("Copy", 1.0, 9, "LINEAR"));
+    m.ok("exec",json!({"code":"C.scene.frame_set(1)\nassert D.objects['Cube'].location.x==2 and D.objects['Copy'].location.x==9"}));
+    m.ok(
+        "animate",
+        json!({"action":"clear","target":"object:Copy","path":"location"}),
+    );
+    let original = m.ok("animate", get);
+    m.ok("session", json!({"action":"close"}));
+    assert!(original.text.contains("1:2,"), "{}", original.text);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn full_workflow() {
     let mut mcp = Mcp::start();
 
