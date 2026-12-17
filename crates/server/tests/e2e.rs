@@ -7874,3 +7874,21 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn indexed_key_preserves_other_components() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action":"launch","headless":true}));
+    for (index, interpolation) in [(1, "CONSTANT"), (0, "LINEAR")] {
+        mcp.ok(
+            "animate",
+            json!({"action":"key","target":"object:Cube","interpolation":interpolation,
+            "keys":[{"path":"location","index":index,"frame":7,"value":3}]}),
+        );
+    }
+    let result = mcp.ok("animate", json!({"action":"get","target":"object:Cube"}));
+    mcp.ok("session", json!({"action":"close"}));
+    has(&result, "location[1]: 1 key(s) 7:3 (CONSTANT)");
+    has(&result, "location[0]: 1 key(s) 7:3 (LINEAR)");
+}
