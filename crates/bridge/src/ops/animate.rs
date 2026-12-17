@@ -348,6 +348,9 @@ fn range(py: Python<'_>, a: &AnimateArgs) -> OpResult {
     if let Some(f) = a.frame {
         scene.call_method1("frame_set", (f,))?;
     }
+    // Blender can clamp the requested bounds.
+    let start = scene.i("frame_start")?;
+    let end = scene.i("frame_end")?;
     let fps = render.f("fps")? / render.f("fps_base")?;
     Ok(Reply::text(format!(
         "Frames {start}-{end} at {} fps ({} s), current frame {}.",

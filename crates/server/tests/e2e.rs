@@ -655,6 +655,21 @@ fn policies(pid: u32) {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn animation_range_reports_stored_bounds() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action":"launch","headless":true}));
+    let updated = mcp.ok(
+        "animate",
+        json!({"action":"range","frame_start":-10,"frame_end":20,"fps":24}),
+    );
+    let actual = mcp.ok("animate", json!({"action":"range"}));
+    mcp.ok("session", json!({"action":"close"}));
+    assert!(updated.text.contains("Frames 0-20 at 24 fps (0.875 s)"));
+    assert_eq!(updated.text.lines().next(), actual.text.lines().next());
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn headless_launch_supports_factory_startup() {
     let mut mcp = Mcp::start();
     let launched = mcp.ok(
