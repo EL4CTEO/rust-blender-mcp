@@ -182,17 +182,17 @@ fn get(py: Python<'_>, a: &AnimateArgs) -> OpResult {
 
 fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
     let target = need_target(py, a)?;
-    if a.keys.is_empty() {
-        return Err(invalid(
-            "key needs keys: [{\"path\": \"location\", \"frame\": 1, \"value\": [0, 0, 0]}, ...]",
-        ));
-    }
     if a.keys
         .iter()
         .any(|k| k.index.is_some_and(|i| i >= 0) && k.value.as_ref().is_some_and(|v| v.is_array()))
     {
         return Err(invalid(
             "An indexed key needs a scalar value. Omit index to key the whole array.",
+        ));
+    }
+    if a.keys.is_empty() {
+        return Err(invalid(
+            "key needs keys: [{\"path\": \"location\", \"frame\": 1, \"value\": [0, 0, 0]}, ...]",
         ));
     }
     let mut touched: Vec<(Obj<'_>, String, f64)> = Vec::new();
