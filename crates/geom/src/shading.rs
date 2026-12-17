@@ -215,8 +215,20 @@ pub fn name_role(name: &str) -> Option<NameRole> {
     if !cur.is_empty() {
         words.push(cur);
     }
-    while words.last().is_some_and(|w| is_noise(w)) {
-        words.pop();
+    // CamelCase splits OpenGL and DirectX. Check the pair before stripping GL.
+    while let [.., last] = words.as_slice() {
+        if let [.., prev, _] = words.as_slice()
+            && matches!(
+                (prev.as_str(), last.as_str()),
+                ("open", "gl") | ("direct", "x")
+            )
+        {
+            words.truncate(words.len() - 2);
+        } else if is_noise(last) {
+            words.pop();
+        } else {
+            break;
+        }
     }
     let last = words.last()?.trim_end_matches(|c: char| c.is_ascii_digit());
     let (_, role, solo) = ROLE_TOKENS.iter().find(|(t, _, _)| *t == last)?;
@@ -495,6 +507,13 @@ mod tests {
             // Conventions and sizes after the role do not hide it.
             ("Brick Wall Normal 4K.png", Some(MapRole::Normal)),
             ("brick_normal_gl.png", Some(MapRole::Normal)),
+            ("Brick_Normal_OpenGL.png", Some(MapRole::Normal)),
+            ("Brick_Normal_DirectX.png", Some(MapRole::Normal)),
+            ("Brick_Normal_opengl.png", Some(MapRole::Normal)),
+            ("Brick_Normal_directx.png", Some(MapRole::Normal)),
+            ("BrickNormalDirectX_4K.png", Some(MapRole::Normal)),
+            ("Brick_Normal_Open.png", None),
+            ("Brick_Normal_X.png", None),
             ("brick_normal_map_2k_v3.png", Some(MapRole::Normal)),
             ("Brick_diffuse_v2.png", Some(MapRole::Color)),
             ("wall.<UDIM>.normal.png", Some(MapRole::Normal)),
