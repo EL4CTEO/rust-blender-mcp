@@ -2,8 +2,7 @@
 //! the direction a 3D vector takes in UV space, and the rotation that lines
 //! it up with +U.
 
-use super::{MeshData, UvEdge, V3, cross, dot, find, len, sub, uv_key};
-use std::collections::HashMap;
+use super::{FastMap, MeshData, UvEdge, V3, cross, dot, fast_map, find, len, sub, uv_key};
 
 /// Island number (0, 1, ...) of every face: faces joined through edges
 /// whose UVs match on both sides. None without a UV layer.
@@ -11,7 +10,7 @@ pub fn uv_islands(m: &MeshData) -> Option<Vec<u32>> {
     let uvs = m.uv.as_ref()?;
     let nf = m.faces();
     let mut parent: Vec<u32> = (0..nf as u32).collect();
-    let mut edges: HashMap<UvEdge, u32> = HashMap::new();
+    let mut edges: FastMap<UvEdge, u32> = fast_map(m.corners() / 2 + 16);
     for f in 0..nf {
         let r = m.face(f);
         for c in r.clone() {
@@ -39,13 +38,18 @@ pub fn uv_islands(m: &MeshData) -> Option<Vec<u32>> {
             }
         }
     }
-    let mut ids: HashMap<u32, u32> = HashMap::new();
+    // Islands are numbered in the order their first face appears.
+    let mut ids = vec![u32::MAX; nf];
+    let mut count = 0u32;
     Some(
         (0..nf)
             .map(|f| {
-                let root = find(&mut parent, f as u32);
-                let next = ids.len() as u32;
-                *ids.entry(root).or_insert(next)
+                let root = find(&mut parent, f as u32) as usize;
+                if ids[root] == u32::MAX {
+                    ids[root] = count;
+                    count += 1;
+                }
+                ids[root]
             })
             .collect(),
     )

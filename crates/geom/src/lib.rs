@@ -135,6 +135,59 @@ impl Analysis {
     }
 }
 
+/// A multiply-and-rotate hasher for the integer keys of the mesh tables.
+/// The default SipHash dominates on meshes with millions of corners; these
+/// tables are only looked up, never iterated in an order that shows.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.add(v as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table reads both the low and the high bits: fold them together.
+        let h = self.0;
+        (h ^ (h >> 32))
+            .wrapping_mul(0xd6e8_feb8_6659_fd93)
+            .rotate_left(29)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+pub(crate) fn fast_map<K, V>(capacity: usize) -> FastMap<K, V> {
+    HashMap::with_capacity_and_hasher(capacity, Default::default())
+}
+
 fn find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
         parent[x as usize] = parent[parent[x as usize] as usize];
@@ -275,7 +328,7 @@ pub fn analyze(m: &MeshData) -> Analysis {
 
     // Duplicates: snap positions to a fine grid and count shared cells.
     let cell = diag * 1e-6;
-    let mut cells: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(nv);
+    let mut cells: FastMap<(i64, i64, i64), u32> = fast_map(nv);
     for i in 0..nv {
         let p = m.point(i);
         *cells
@@ -334,7 +387,8 @@ pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
     let nf = m.faces();
     let mut a = UvAudit::default();
     let mut parent: Vec<u32> = (0..nf as u32).collect();
-    let mut edges: HashMap<UvEdge, u32> = HashMap::new();
+    // Most corners share their edge with one neighbour.
+    let mut edges: FastMap<UvEdge, u32> = fast_map(m.corners() / 2 + 16);
     for f in 0..nf {
         let r = m.face(f);
         let mut area = 0.0f64;
@@ -376,14 +430,15 @@ pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
         .iter()
         .filter(|c| outside(c[0], c[1]))
         .count();
-    let mut roots: HashMap<u32, bool> = HashMap::new();
+    // Per root face: 0 not an island, 1 an island, 2 an island reaching outside.
+    let mut roots = vec![0u8; nf];
     for f in 0..nf {
-        let root = find(&mut parent, f as u32);
+        let root = find(&mut parent, f as u32) as usize;
         let out = m.face(f).any(|c| outside(uvs[c * 2], uvs[c * 2 + 1]));
-        *roots.entry(root).or_insert(false) |= out;
+        roots[root] = roots[root].max(1 + u8::from(out));
     }
-    a.islands = roots.len();
-    a.islands_outside = roots.values().filter(|o| **o).count();
+    a.islands = roots.iter().filter(|r| **r > 0).count();
+    a.islands_outside = roots.iter().filter(|r| **r == 2).count();
     Some(a)
 }
 
