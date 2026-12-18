@@ -253,6 +253,9 @@ pub fn rotate_islands(m: &MeshData, uv: &mut [f32], islands: &[u32], rotations: 
     let mut hi = vec![[f64::MIN; 2]; n];
     for (f, isl) in islands.iter().enumerate() {
         let i = *isl as usize;
+        if rotations.get(i).copied().flatten().is_none() {
+            continue;
+        }
         for c in m.face(f) {
             for k in 0..2 {
                 let x = uv[c * 2 + k] as f64;
@@ -415,5 +418,26 @@ mod tests {
         apart.uv.as_mut().unwrap()[8] = 5.0;
         apart.uv.as_mut().unwrap()[14] = 5.0;
         assert_eq!(uv_islands(&apart).unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn rotate_islands_ignores_islands_past_rotations_slice() {
+        let m = MeshData {
+            co: vec![
+                0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 2., 0., 0., 2., 1., 0.,
+            ],
+            edges: vec![],
+            loop_verts: vec![0, 1, 2, 3, 1, 4, 5, 2],
+            loop_edges: vec![],
+            loop_start: vec![0, 4],
+            uv: Some(vec![
+                0., 0., 1., 0., 1., 1., 0., 1., 5., 0., 6., 0., 6., 1., 5., 1.,
+            ]),
+        };
+        let islands = uv_islands(&m).unwrap();
+        assert_eq!(islands, vec![0, 1]);
+        let mut uv = m.uv.clone().unwrap();
+        rotate_islands(&m, &mut uv, &islands, &[Some(std::f64::consts::FRAC_PI_2)]);
+        assert_eq!(&uv[8..], &[5., 0., 6., 0., 6., 1., 5., 1.]);
     }
 }
