@@ -689,6 +689,47 @@ fn headless_launch_supports_factory_startup() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn mesh_selection_change_counts_and_uv_units() {
+    let mut m = Mcp::start_with(&["--factory-startup"]);
+    m.ok("session", json!({"action":"launch","headless":true}));
+    let empty = m.call(
+        "mesh_edit",
+        json!({"objects":["Cube"],"op":"bevel","distance":0.1,"select":{"indices":[]}}),
+    );
+    assert!(
+        empty.error && empty.text.contains("indices"),
+        "{}",
+        empty.text
+    );
+    m.ok("exec",json!({"code":"import bpy\nassert len(D.objects['Cube'].data.polygons)==6\nD.materials.new('Paint')\nbpy.ops.mesh.primitive_plane_add()\nC.scene.unit_settings.system='METRIC'\nC.scene.unit_settings.scale_length=0.01"}));
+    for args in [
+        json!({"objects":["Cube"],"op":"set_sharp","select":{"indices":[0]}}),
+        json!({"objects":["Cube"],"op":"set_face_material","material":"Paint","select":{"indices":[0]}}),
+    ] {
+        for count in [1, 0] {
+            let r = m.ok("mesh_edit", args.clone());
+            assert_eq!(r.data["objects"][0]["changed"], count, "{}", r.text);
+        }
+    }
+    m.ok(
+        "uv",
+        json!({"method":"planar","axis":"Z","objects":["Plane"],"physical_scale":[1,1]}),
+    );
+    m.ok("exec",json!({"code":"u=[v.vector.x for v in D.objects['Plane'].data.uv_layers.active.uv]\nassert abs(max(u)-min(u)-0.02)<1e-6"}));
+    let clash = m.call(
+        "uv",
+        json!({"method":"planar","objects":["Plane"],"layer":"position"}),
+    );
+    assert!(clash.error, "{}", clash.text);
+    m.ok(
+        "exec",
+        json!({"code":"assert len(D.objects['Plane'].data.uv_layers)==1"}),
+    );
+    m.ok("session", json!({"action":"close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn file_checkpoint_deps_relink_and_purge() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
