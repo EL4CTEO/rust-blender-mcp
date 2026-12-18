@@ -168,7 +168,7 @@ fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
             "key needs keys: [{\"path\": \"location\", \"frame\": 1, \"value\": [0, 0, 0]}, ...]",
         ));
     }
-    let mut touched: Vec<(Obj<'_>, String, f64)> = Vec::new();
+    let mut touched = Vec::new();
     for k in &a.keys {
         let (id, path) = owner_of(&target, &k.path)?;
         if let Some(value) = &k.value {
@@ -206,7 +206,7 @@ fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
         if !ok.is_truthy()? {
             return Err(invalid(format!("'{}' could not be keyed", k.path)));
         }
-        touched.push((id, path, k.frame));
+        touched.push((id, path, k));
     }
     if let Some(interp) = &a.interpolation {
         let interp = interp.trim().to_uppercase();
@@ -219,10 +219,15 @@ fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
         for id in ids {
             for (_, fc) in channels(&id)? {
                 let path = fc.string("data_path")?;
+                let index = fc.i("array_index")?;
                 let frames: Vec<f64> = touched
                     .iter()
-                    .filter(|(tid, p, _)| tid.is(&id) && *p == path)
-                    .map(|(_, _, f)| *f)
+                    .filter(|(tid, p, key)| {
+                        tid.is(&id)
+                            && *p == path
+                            && key.index.is_none_or(|i| i == -1 || i64::from(i) == index)
+                    })
+                    .map(|(_, _, key)| key.frame)
                     .collect();
                 if frames.is_empty() {
                     continue;
