@@ -2922,6 +2922,68 @@ fn mesh_edit_subelement_ops_and_verified_export() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn verified_export_counts_text_curves_surfaces_and_metaballs() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // Exporters turn these into meshes, so the check has to count them too.
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+def add(op, name, x, **kw):\n    op(location=(x, 0, 0), **kw)\n    C.object.name = name\n    return C.object\n\
+add(bpy.ops.mesh.primitive_cube_add, 'V_Cube', 0)\n\
+add(bpy.ops.object.text_add, 'V_Text', 3)\n\
+add(bpy.ops.curve.primitive_bezier_circle_add, 'V_Pipe', 6).data.bevel_depth = 0.1\n\
+add(bpy.ops.curve.primitive_bezier_curve_add, 'V_Wire', 9)\n\
+add(bpy.ops.surface.primitive_nurbs_surface_sphere_add, 'V_Surf', 12)\n\
+add(bpy.ops.object.metaball_add, 'V_Meta', 15)\n\
+add(bpy.ops.object.metaball_add, 'V_Meta.001', 18)"}),
+    );
+    let dir = std::env::temp_dir();
+    let id = std::process::id();
+    // (format, objects to export, mesh objects the file holds)
+    let cases = [
+        // glTF skips the wire (no faces) and the metaballs.
+        ("glb", json!([]), 4),
+        // FBX writes every one, the wire and the second metaball (whose family's
+        // mesh is on V_Meta) as empty meshes.
+        ("fbx", json!([]), 7),
+        // OBJ skips the second metaball, which has no vertices of its own.
+        // The bevelled pipe is left out: Blender 5.3 writes it to OBJ twice.
+        (
+            "obj",
+            json!([
+                "V_Cube",
+                "V_Text",
+                "V_Wire",
+                "V_Surf",
+                "V_Meta",
+                "V_Meta.001"
+            ]),
+            5,
+        ),
+    ];
+    for (ext, objects, meshes) in cases {
+        let path = dir.join(format!("bmcp_e2e_converted_{id}.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path.to_string_lossy(), "objects": objects,
+                   "verify_reimport": true}),
+        );
+        let verify = &out.data["verify"];
+        assert_eq!(verify["parity"], true, "{ext}: {}", out.text);
+        assert_eq!(verify["expected"]["objects"], meshes, "{ext}: {}", out.text);
+        assert!(
+            verify["expected"]["triangles"].as_u64().unwrap() > 1500,
+            "{ext}: {}",
+            out.text
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
