@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+### Faster
+
+- UV islands, the UV audit, duplicate detection and the CRC-32 of PNG files do the same work in less time on large meshes. Results are unchanged. `cargo run --release -p bmcp-geom --example bench` measures them.
+
+### Fixed
+
+- `render` with several cameras keeps the root folder of the output path instead of dropping it (#59).
+- `animate` reports the frame range and duration of the scene (#61), an indexed key edit leaves the interpolation of other keyframes alone (#60), and objects that share an action are edited one at a time with the keyframes actually stored reported back.
+- `mesh` refuses an empty index filter, counts the edits it really made, and honours UV units and layer names.
+- UDIM textures are recognised by the `<UVTILE>` placeholder and by expanded tile numbers.
+- Normal maps named with an OpenGL or DirectX suffix are recognised (#56).
+- UV alignment skips islands that are not rotated or whose index is out of range.
+- A data path with backslash-escaped quotes is split correctly.
+- An exposure label never reads `-0.0`.
+
 ## 0.5.7
 
 ### New
