@@ -103,6 +103,13 @@ fn describe_channels(id: &Obj<'_>, lines: &mut Vec<String>) -> PyResult<usize> {
             .get_item(0)
             .and_then(|k| k.string("interpolation"))
             .unwrap_or_default();
+        let mut mixed = false;
+        for i in 1..n {
+            if keys.get_item(i)?.string("interpolation")? != interp {
+                mixed = true;
+                break;
+            }
+        }
         let path = fc.string("data_path")?;
         let index = fc.i("array_index")?;
         let is_array = index > 0 || paths.iter().filter(|p| **p == path).count() > 1;
@@ -115,7 +122,9 @@ fn describe_channels(id: &Obj<'_>, lines: &mut Vec<String>) -> PyResult<usize> {
             },
             shown.join(", "),
             if n > 16 { ", ..." } else { "" },
-            if interp.is_empty() || interp == "BEZIER" {
+            if mixed {
+                " (MIXED)".to_string()
+            } else if interp.is_empty() || interp == "BEZIER" {
                 String::new()
             } else {
                 format!(" ({interp})")
@@ -145,6 +154,16 @@ fn get(py: Python<'_>, a: &AnimateArgs) -> OpResult {
     {
         total += describe_channels(&data, &mut lines)?;
     }
+    let owner = target
+        .opt("data")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| target.clone());
+    if owner.hasattr("shape_keys")?
+        && let Some(keys) = owner.opt("shape_keys")?
+    {
+        total += describe_channels(&keys, &mut lines)?;
+    }
     if total == 0 {
         return Ok(Reply::text(format!(
             "{} has no keyframes.",
@@ -163,6 +182,14 @@ fn get(py: Python<'_>, a: &AnimateArgs) -> OpResult {
 
 fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
     let target = need_target(py, a)?;
+    if a.keys
+        .iter()
+        .any(|k| k.index.is_some_and(|i| i >= 0) && k.value.as_ref().is_some_and(|v| v.is_array()))
+    {
+        return Err(invalid(
+            "An indexed key needs a scalar value. Omit index to key the whole array.",
+        ));
+    }
     if a.keys.is_empty() {
         return Err(invalid(
             "key needs keys: [{\"path\": \"location\", \"frame\": 1, \"value\": [0, 0, 0]}, ...]",
@@ -234,7 +261,10 @@ fn key(py: Python<'_>, a: &AnimateArgs) -> OpResult {
                 }
                 for kp in fc.g("keyframe_points")?.each()? {
                     let at: f64 = kp.g("co")?.get_item(0)?.extract()?;
-                    if frames.iter().any(|f| (f - at).abs() < 1e-3) {
+                    if frames
+                        .iter()
+                        .any(|f| (f64::from(*f as f32) - at).abs() < 1e-3)
+                    {
                         kp.setattr("interpolation", interp.as_str()).map_err(|e| {
                             invalid(format!(
                                 "unknown interpolation '{interp}' ({}); use BEZIER, LINEAR or CONSTANT",
