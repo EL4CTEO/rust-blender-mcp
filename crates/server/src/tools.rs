@@ -115,6 +115,18 @@ pub struct AssetsArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MeshyArgs {
+    /// Text description for an untextured preview. Give either prompt or image_url.
+    pub prompt: Option<String>,
+    /// What the preview should avoid (text generation only).
+    pub negative_prompt: Option<String>,
+    /// Public image URL or image data URI. Give either image_url or prompt.
+    pub image_url: Option<String>,
+    /// Texture the generated image-to-3D model. Defaults to true.
+    pub should_texture: Option<bool>,
+}
+
 fn text_result(text: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text.into())])
 }
@@ -181,6 +193,9 @@ fn instance_json(
 impl BlenderServer {
     pub fn new(sessions: Arc<Sessions>) -> Self {
         let mut tool_router = Self::tool_router();
+        if sessions.cfg.asset_keys.meshy.is_none() {
+            tool_router.map.remove("meshy");
+        }
         let routing = serde_json::to_value(schemars::schema_for!(Routing)).unwrap_or_default();
         for route in tool_router.map.values_mut() {
             let mut schema = route.attr.input_schema.as_ref().clone();
@@ -931,6 +946,62 @@ impl BlenderServer {
     }
 
     #[tool(
+        description = "Generate a 3D model using your Meshy credits, then import it into local Blender. Give a prompt for an untextured text-to-3D preview, or an image_url for image-to-3D."
+    )]
+    async fn meshy(
+        &self,
+        Parameters(args): Parameters<MeshyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.sessions.cfg.read_only {
+            return Ok(error_result("Denied: the server is in read-only mode."));
+        }
+        if self.sessions.cfg.remote.is_some() {
+            return Ok(error_result(
+                "meshy import downloads files to this machine, which the remote Blender cannot read; it does not work over --connect.",
+            ));
+        }
+        let input = match (args.prompt, args.image_url) {
+            (Some(prompt), None) if !prompt.trim().is_empty() => assets::meshy::Input::Text {
+                prompt,
+                negative_prompt: args.negative_prompt,
+            },
+            (None, Some(image_url)) if !image_url.trim().is_empty() => {
+                assets::meshy::Input::Image {
+                    image_url,
+                    should_texture: args.should_texture.unwrap_or(true),
+                }
+            }
+            _ => {
+                return Ok(error_result(
+                    "Give either a non-empty prompt or image_url, not both.",
+                ));
+            }
+        };
+        let Some(key) = self.sessions.cfg.asset_keys.meshy.clone() else {
+            return Ok(error_result("Set BMCP_MESHY_API_KEY to use Meshy."));
+        };
+        let generated = tokio::task::spawn_blocking(move || assets::meshy::generate(&key, input))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let generated = match generated {
+            Ok(model) => model,
+            Err(e) => return Ok(error_result(format!("{e:#}"))),
+        };
+        let op = Op::File(FileArgs {
+            action: FileAction::Import,
+            path: Some(generated.path.to_string_lossy().replace('\\', "/")),
+            ..Default::default()
+        });
+        Ok(match self.call(op).await {
+            Ok(mut reply) => {
+                reply.text = format!("Meshy task {}\n{}", generated.id, reply.text);
+                reply_to_result(reply)
+            }
+            Err(e) => e,
+        })
+    }
+
+    #[tool(
         description = "Set properties of any datablock or struct by name: the write side of inspect. Works for objects, modifiers, materials, lights, cameras, render and scene settings, custom properties. Wrong names or values come back with the valid ones."
     )]
     async fn set(&self, Parameters(args): Parameters<SetArgs>) -> Result<CallToolResult, McpError> {
@@ -1415,6 +1486,84 @@ impl ServerHandler for BlenderServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(meshy: Option<String>) -> crate::sessions::Config {
+        crate::sessions::Config {
+            policy: bmcp_proto::ExecPolicy::Guarded,
+            read_only: false,
+            blender: None,
+            pid: None,
+            factory_startup: false,
+            remote: None,
+            tcp_listen: None,
+            asset_keys: assets::AssetKeys {
+                meshy,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn meshy_is_only_registered_with_a_key() {
+        let default = BlenderServer::new(Arc::new(Sessions::new(config(None))));
+        assert!(default.tool_router.get("meshy").is_none());
+        assert_eq!(default.tool_router.map.len(), 21);
+
+        let enabled = BlenderServer::new(Arc::new(Sessions::new(config(Some("test".into())))));
+        assert!(enabled.tool_router.get("meshy").is_some());
+        assert_eq!(enabled.tool_router.map.len(), 22);
+    }
+
+    #[tokio::test]
+    async fn meshy_denies_read_only_remote_and_invalid_inputs() {
+        let mut cfg = config(Some("test".into()));
+        cfg.read_only = true;
+        cfg.remote = Some(crate::sessions::Remote {
+            addr: "127.0.0.1:1".into(),
+            token: "test".into(),
+        });
+        let cases = [
+            (cfg.clone(), None, None, "read-only mode"),
+            (
+                {
+                    cfg.read_only = false;
+                    cfg.clone()
+                },
+                None,
+                None,
+                "does not work over --connect",
+            ),
+            (
+                {
+                    cfg.remote = None;
+                    cfg.clone()
+                },
+                None,
+                None,
+                "Give either",
+            ),
+            (
+                cfg,
+                Some("chair"),
+                Some("https://example.com/chair.png"),
+                "not both",
+            ),
+        ];
+        for (cfg, prompt, image_url, message) in cases {
+            let server = BlenderServer::new(Arc::new(Sessions::new(cfg)));
+            let result = server
+                .meshy(Parameters(MeshyArgs {
+                    prompt: prompt.map(String::from),
+                    image_url: image_url.map(String::from),
+                    negative_prompt: None,
+                    should_texture: None,
+                }))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(result.content[0].as_text().unwrap().text.contains(message));
+        }
+    }
 
     #[test]
     fn reply_data_becomes_structured_content() {
