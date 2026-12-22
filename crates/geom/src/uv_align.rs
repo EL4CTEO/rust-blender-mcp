@@ -2,42 +2,14 @@
 //! the direction a 3D vector takes in UV space, and the rotation that lines
 //! it up with +U.
 
-use super::{FastMap, MeshData, UvEdge, V3, cross, dot, fast_map, find, len, sub, uv_key};
+use super::{MeshData, V3, cross, dot, find, join_faces, len, sub};
 
 /// Island number (0, 1, ...) of every face: faces joined through edges
 /// whose UVs match on both sides. None without a UV layer.
 pub fn uv_islands(m: &MeshData) -> Option<Vec<u32>> {
     let uvs = m.uv.as_ref()?;
     let nf = m.faces();
-    let mut parent: Vec<u32> = (0..nf as u32).collect();
-    let mut edges: FastMap<UvEdge, u32> = fast_map(m.corners() / 2 + 16);
-    for f in 0..nf {
-        let r = m.face(f);
-        for c in r.clone() {
-            let next = if c + 1 == r.end { r.start } else { c + 1 };
-            let (a0, a1) = (m.loop_verts[c], m.loop_verts[next]);
-            let (k0, k1) = (
-                uv_key(uvs[c * 2], uvs[c * 2 + 1]),
-                uv_key(uvs[next * 2], uvs[next * 2 + 1]),
-            );
-            let key = if a0 <= a1 {
-                (a0, a1, k0, k1)
-            } else {
-                (a1, a0, k1, k0)
-            };
-            match edges.get(&key) {
-                Some(&other) => {
-                    let (x, y) = (find(&mut parent, f as u32), find(&mut parent, other));
-                    if x != y {
-                        parent[x as usize] = y;
-                    }
-                }
-                None => {
-                    edges.insert(key, f as u32);
-                }
-            }
-        }
-    }
+    let mut parent = join_faces(m, uvs);
     // Islands are numbered in the order their first face appears.
     let mut ids = vec![u32::MAX; nf];
     let mut count = 0u32;

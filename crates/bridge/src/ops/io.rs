@@ -461,10 +461,11 @@ def written(objs, visibility, layer_only):
     collections the view layer excludes."""
     layer = set()
     def walk(lc):
+        # A child can be kept in the view layer when its parent is excluded.
         if not lc.exclude:
             layer.update(lc.collection.objects)
-            for child in lc.children:
-                walk(child)
+        for child in lc.children:
+            walk(child)
     walk(bpy.context.view_layer.layer_collection)
     shown = rendered = None
     if visibility == "viewport":

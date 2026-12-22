@@ -672,7 +672,7 @@ pub struct MeshSetArgs {
     /// Shade smooth instead of flat.
     #[serde(default)]
     pub smooth: bool,
-    /// Collection for a new object. Default: the active collection.
+    /// Collection for a new object. Default: the scene's.
     #[serde(default)]
     pub collection: Option<String>,
     /// Material to assign (must exist).

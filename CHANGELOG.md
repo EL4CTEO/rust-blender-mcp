@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0
+
+### New
+
+- `uv method=audit` finds real UV overlaps, between islands and inside one, with the islands and areas involved. Stacked copies count as findings too, so a layout that used to pass may now be reported (#87).
+- `file action=new` takes `empty` to start without the startup cube, camera and light (#85).
+- `look` with `isolate` works in the camera and pose views, and `shading=material` says which image it shows when that is not the one linked to Base Color (#86).
+- `measure action=check` accepts globs in `objects`, like the other measure actions (#84).
+
+### Changed
+
+- `file action=import` of anything but a `.blend` puts the objects into the requested `collection`, which used to be ignored. `link`, `objects` and `collections` only work for `.blend` files and are now refused for the others (#88).
+
+### Faster
+
+- The UV audit and UV islands take about a fifth of the time on a mesh of 2.25 million faces. Results are unchanged.
+
+### Fixed
+
+- `file action=export` counts only the objects the format writes and names the ones left out, with the reason (#80, #82).
+- `verify_reimport` no longer reports a mismatch for text, curves, surfaces and metaballs (#79, #81).
+- `mesh op=set_geometry` keeps the UVs when invalid faces are removed, gives the new faces the requested `material` when the mesh already had another one, and refuses a mesh with shape keys, which kept showing the old shape.
+
+Thanks to rmfraess for #84 to #88 and to CamranShahvali for #79 to #82.
+
 ## 0.6.0
 
 ### Faster
