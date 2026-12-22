@@ -67,6 +67,44 @@ fn exporter(ext: &str) -> Option<Exporter> {
     }
 }
 
+/// Objects an exporter leaves out on its own: those hidden in the viewport
+/// or from renders, depending on what it evaluates (OBJ follows the
+/// viewport; STL, PLY, USD and Alembic follow renders), and, in every
+/// format but glTF, those in collections the view layer excludes. Measured
+/// on Blender 5.3 with each exporter's evaluation mode.
+fn skips(ext: &str, kw: &Map<String, Value>) -> (Option<&'static str>, bool) {
+    let mode = |k: &str| kw.get(k).and_then(Value::as_str).unwrap_or_default();
+    match ext {
+        "glb" | "gltf" => (None, false),
+        "fbx" => (None, true),
+        "obj" if mode("export_eval_mode") == "DAG_EVAL_RENDER" => (Some("render"), true),
+        "obj" => (Some("viewport"), true),
+        "usd" | "usdc" | "usda" | "usdz" | "abc" if mode("evaluation_mode") == "VIEWPORT" => {
+            (Some("viewport"), true)
+        }
+        _ => (Some("render"), true),
+    }
+}
+
+/// "OBJ leaves out 2 object(s): A (hidden in the viewport), B (...)."
+fn left_out_note(ext: &str, left_out: &[(String, String)]) -> String {
+    const SHOWN: usize = 10;
+    let mut names: Vec<String> = left_out
+        .iter()
+        .take(SHOWN)
+        .map(|(name, why)| format!("{name} ({why})"))
+        .collect();
+    if left_out.len() > SHOWN {
+        names.push(format!("{} more", left_out.len() - SHOWN));
+    }
+    format!(
+        "{} leaves out {} object(s): {}.",
+        ext.to_uppercase(),
+        left_out.len(),
+        names.join(", ")
+    )
+}
+
 fn importer(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "glb" | "gltf" => "import_scene.gltf",
@@ -415,6 +453,41 @@ def finish(state):
             pass
     vl.objects.active = state["active"]
     return len([p for p in ids() if p not in state["before"]])
+
+def written(objs, visibility, layer_only):
+    """The objects an exporter writes, and (name, reason) for those it
+    leaves out. visibility "viewport" keeps what the viewport shows,
+    "render" what renders show; layer_only leaves out objects of
+    collections the view layer excludes."""
+    layer = set()
+    def walk(lc):
+        if not lc.exclude:
+            layer.update(lc.collection.objects)
+            for child in lc.children:
+                walk(child)
+    walk(bpy.context.view_layer.layer_collection)
+    shown = rendered = None
+    if visibility == "viewport":
+        shown = {o.original for o in bpy.context.evaluated_depsgraph_get().objects}
+    elif visibility == "render":
+        rendered = set()
+        def mark(c):
+            if not c.hide_render:
+                rendered.add(c)
+                for child in c.children:
+                    mark(child)
+        mark(bpy.context.scene.collection)
+    keep, left = [], []
+    for o in objs:
+        if layer_only and o not in layer:
+            left.append((o.name, "in an excluded collection"))
+        elif shown is not None and o not in shown:
+            left.append((o.name, "hidden in the viewport"))
+        elif rendered is not None and (o.hide_render or not any(c in rendered for c in o.users_collection)):
+            left.append((o.name, "hidden from renders"))
+        else:
+            keep.append(o)
+    return keep, left
 "#;
 
 /// Imports the written file into a scratch collection, measures it and
@@ -510,16 +583,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         lookup::objects(py, &a.objects)?
     };
     let use_selection = !targets.is_empty() || a.selected;
-    let count = if !targets.is_empty() {
-        targets.len()
-    } else if a.selected {
-        if selected_count == 0 {
-            return Err(invalid("selected=true but nothing is selected"));
-        }
-        selected_count
-    } else {
-        all.len()
-    };
+    if targets.is_empty() && a.selected && selected_count == 0 {
+        return Err(invalid("selected=true but nothing is selected"));
+    }
 
     let mut base = exp.base.as_object().cloned().unwrap_or_default();
     base.extend(preset_kw.as_object().cloned().unwrap_or_default());
@@ -536,23 +602,42 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         .iter()
         .filter_map(|k| a.options.get(*k).or_else(|| base.get(*k)))
         .all(|v| v.as_bool() != Some(false));
+    // The exporter skips some of what was asked for on its own (hidden
+    // objects, excluded collections): count and check what it writes.
+    let helpers = PyDict::new(py);
+    py.run(VERIFY, Some(&helpers), None)?;
+    let asked: Vec<Obj<'_>> = if !targets.is_empty() {
+        targets.clone()
+    } else if a.selected {
+        all.iter()
+            .filter(|o| {
+                o.call_method0("select_get")
+                    .and_then(|s| s.is_truthy())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    } else {
+        all.clone()
+    };
+    update(py);
+    let mut kw = base.clone();
+    kw.extend(a.options.clone());
+    let (visibility, layer_only) = skips(&ext, &kw);
+    let (exported, left_out): (Vec<Obj<'_>>, Vec<(String, String)>) = helpers
+        .get_item("written")?
+        .ok_or_else(|| invalid("the export helper is missing"))?
+        .call1((asked, visibility, layer_only))
+        .map_err(|e| invalid(format!("export failed: {}", describe(py, &e))))?
+        .extract()?;
+    let count = exported.len();
+    if count == 0 && !left_out.is_empty() {
+        return Err(invalid(format!(
+            "nothing to export: {}",
+            left_out_note(&ext, &left_out)
+        )));
+    }
     let verify = if a.verify_reimport {
-        let helpers = PyDict::new(py);
-        py.run(VERIFY, Some(&helpers), None)?;
-        let exported: Vec<Obj<'_>> = if !targets.is_empty() {
-            targets.clone()
-        } else if a.selected {
-            all.iter()
-                .filter(|o| {
-                    o.call_method0("select_get")
-                        .and_then(|s| s.is_truthy())
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect()
-        } else {
-            all.clone()
-        };
         update(py);
         let (kinds, needs) = mesh_kinds(&ext);
         let expected = helpers
@@ -607,6 +692,10 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         text.push(' ');
         text.push_str(note);
     }
+    if !left_out.is_empty() {
+        text.push(' ');
+        text.push_str(&left_out_note(&ext, &left_out));
+    }
     let mut data = json!({
         "path": a.path,
         "format": ext,
@@ -615,6 +704,10 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         "whole_scene": !use_selection,
         "options": typed,
         "object_count": count,
+        "left_out": left_out
+            .iter()
+            .map(|(name, reason)| json!({"name": name, "reason": reason}))
+            .collect::<Vec<_>>(),
         "size_bytes": size,
         "sha256": sha,
     });

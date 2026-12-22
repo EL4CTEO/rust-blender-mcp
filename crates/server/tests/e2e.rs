@@ -3715,6 +3715,88 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn export_reports_the_objects_a_format_leaves_out() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'L_Cube'\n\
+bpy.ops.mesh.primitive_uv_sphere_add(location=(3, 0, 0))\nC.object.name = 'L_Hidden'\n\
+bpy.ops.mesh.primitive_cube_add(location=(6, 0, 0))\nC.object.name = 'L_NoRender'\nC.object.hide_render = True\n\
+bpy.ops.mesh.primitive_cube_add(location=(9, 0, 0))\nC.object.name = 'L_Excluded'\n\
+o = C.object\nc = D.collections.new('L_Off')\nC.scene.collection.children.link(c)\n\
+for u in list(o.users_collection):\n    u.objects.unlink(o)\n\
+c.objects.link(o)\nC.view_layer.layer_collection.children['L_Off'].exclude = True"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "visibility", "objects": ["L_Hidden"], "options": {"viewport": false}}),
+    );
+    let dir = std::env::temp_dir();
+    let id = std::process::id();
+    // (format, objects written, objects left out)
+    let cases = [
+        ("glb", 4, json!([])),
+        (
+            "fbx",
+            3,
+            json!([["L_Excluded", "in an excluded collection"]]),
+        ),
+        (
+            "obj",
+            2,
+            json!([
+                ["L_Hidden", "hidden in the viewport"],
+                ["L_Excluded", "in an excluded collection"]
+            ]),
+        ),
+        (
+            "stl",
+            2,
+            json!([
+                ["L_NoRender", "hidden from renders"],
+                ["L_Excluded", "in an excluded collection"]
+            ]),
+        ),
+    ];
+    for (ext, written, left_out) in cases {
+        let path = dir.join(format!("bmcp_e2e_left_out_{id}.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path.to_string_lossy(), "verify_reimport": true}),
+        );
+        assert_eq!(out.data["objects"], written, "{ext}: {}", out.text);
+        let reported: Vec<Value> = out.data["left_out"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| json!([o["name"], o["reason"]]))
+            .collect();
+        assert_eq!(json!(reported), left_out, "{ext}: {}", out.text);
+        assert_eq!(out.data["verify"]["parity"], true, "{ext}: {}", out.text);
+        if written < 4 {
+            assert!(out.text.contains("leaves out"), "{ext}: {}", out.text);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    // Only skipped objects asked for: nothing would be written.
+    let path = dir.join(format!("bmcp_e2e_left_out_{id}.obj"));
+    let none = mcp.call(
+        "file",
+        json!({"action": "export", "path": path.to_string_lossy(), "objects": ["L_Hidden"]}),
+    );
+    assert!(
+        none.error && none.text.contains("nothing to export") && none.text.contains("L_Hidden"),
+        "{}",
+        none.text
+    );
+    assert!(!path.exists());
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn qa_regressions_read_only_exec_slots_parent_animation_and_shared_meshes() {
     let mut mcp = Mcp::start();
     let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
