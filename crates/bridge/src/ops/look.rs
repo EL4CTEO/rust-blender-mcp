@@ -421,7 +421,7 @@ fn shown_materials<'py>(scene: &Obj<'py>) -> PyResult<Vec<(String, Obj<'py>)>> {
 }
 
 const BASE_COLOR: &CStr = cr#"
-def base_color(m):
+def principled(m):
     if not getattr(m, "use_nodes", True) or m.node_tree is None:
         return None
     nodes = m.node_tree.nodes
@@ -434,41 +434,333 @@ def base_color(m):
             break
     if p is None:
         p = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    return p
+
+def texture_class(n):
+    return n.type.startswith("TEX_") and n.type != "TEX_COORD"
+
+def key(n):
+    return n.as_pointer()
+
+# Modifiers that neither add nor drop UV maps.
+KEEPS_UVS = {
+    "ARMATURE", "BEVEL", "CORRECTIVE_SMOOTH", "CURVE", "DECIMATE", "DISPLACE",
+    "EDGE_SPLIT", "LATTICE", "MASK", "MIRROR", "MULTIRES", "SHRINKWRAP",
+    "SIMPLE_DEFORM", "SMOOTH", "SOLIDIFY", "SUBSURF", "TRIANGULATE",
+    "WEIGHTED_NORMAL", "WELD",
+}
+
+def textured(o):
+    # Whether Workbench draws images on this object (ObjectState in
+    # workbench_state.cc) or its viewport colour; None when the final mesh
+    # may differ from the one Python sees.
+    if o.display_type != "TEXTURED":
+        return False
+    if o.type != "MESH" or o.mode != "OBJECT" or o.data.is_editmode:
+        return None
+    if any(m.type not in KEEPS_UVS for m in o.modifiers):
+        return None
+    return len(o.data.uv_layers) > 0
+
+class TooComplex(Exception):
+    # Groups nested over DEPTH levels below the material, or a tree with
+    # over OUTCOMES nodes that may be the one drawn.
+    pass
+
+class TooDeep(TooComplex):
+    # Depends on how deep the caller is, so never cached for the group.
+    pass
+
+class Exhausted(Exception):
+    # The request's group budget ran out; another material may still fit.
+    pass
+
+class Picker:
+    # Mirrors node_get_active (nodes/shader/node_shader_util.cc), which picks
+    # the node Workbench draws in texture colour mode. Gives every node it
+    # may pick: one when the pick is certain, several when it rests on
+    # Blender's internal node order, which Python does not see. Results are
+    # cached per group with the levels read below it, so the depth limit
+    # holds whichever material comes first. At most GROUPS groups are read
+    # per look; past a limit the answer is unknown rather than a guess.
+    GROUPS = 1024
+    DEPTH = 100
+    OUTCOMES = 64
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.users = None
+        self.memo = {}
+        self.visiting = set()
+        self.evaluated = 0
+
+    def on_objects(self, m):
+        # textured() of the objects with this material: True or False when
+        # they all agree, else None.
+        if self.users is None:
+            self.users = {}
+            for o in self.scene.objects:
+                if not o.hide_render:
+                    for s in o.material_slots:
+                        if s.material is not None:
+                            self.users.setdefault(key(s.material), set()).add(textured(o))
+        states = self.users[key(m)]
+        return next(iter(states)) if len(states) == 1 else None
+
+    def pick(self, tree, depth=0):
+        # The nodes that may be drawn, and how many group levels below this
+        # tree were read to tell.
+        if tree is None:
+            return {0: None}, -1
+        k = key(tree)
+        found = self.memo.get(k)
+        if found is TooComplex:
+            raise TooComplex
+        if found is not None:
+            if depth + found[1] > self.DEPTH:
+                raise TooDeep
+            return found
+        if k in self.visiting or depth > self.DEPTH:
+            raise TooDeep
+        if depth > 0:
+            # Material trees are free: a direct texture is always read.
+            if self.evaluated >= self.GROUPS:
+                raise Exhausted
+            self.evaluated += 1
+        self.visiting.add(k)
+        try:
+            out = self.evaluate(tree, depth)
+            if len(out[0]) > self.OUTCOMES:
+                raise TooComplex
+        except TooDeep:
+            raise
+        except TooComplex:
+            self.memo[k] = TooComplex
+            raise
+        finally:
+            self.visiting.discard(k)
+        self.memo[k] = out
+        return out
+
+    def evaluate(self, tree, depth):
+        nodes = list(tree.nodes)
+        active = tree.nodes.active
+        if active is not None and active.show_texture:
+            return {key(active): active}, 0
+        flagged = [n for n in nodes if n.show_texture]
+        groups = [n for n in nodes if n.type == "GROUP" and not n.show_texture]
+        loose = {key(n): n for n in nodes if not n.show_texture and texture_class(n)}
+        out, levels = {}, 0
+        if active is not None and active.type == "GROUP":
+            inner, below = self.pick(active.node_tree, depth + 1)
+            levels = below + 1
+            out.update((k, n) for k, n in inner.items() if n is not None)
+            if 0 not in inner:
+                return out, levels
+        if flagged:
+            out.update((key(n), n) for n in flagged)
+            return out, levels
+        others = [g for g in groups if g != active]
+        if others:
+            certain = False
+            for g in others:
+                inner, below = self.pick(g.node_tree, depth + 1)
+                levels = max(levels, below + 1)
+                ok = {k: n for k, n in inner.items()
+                      if n is not None and (n.show_texture or not loose)}
+                out.update(ok)
+                certain = certain or (ok and len(ok) == len(inner))
+            if certain:
+                return out, levels
+        out.update(loose or {0: None})
+        return out, levels
+
+def describe(m, picker, textures):
+    # (unlinked colour, what is linked straight into Base Color, its image,
+    # predicted picture, its image, reason) for a material with a Principled
+    # BSDF, else None. Links through other nodes are not followed.
+    p = principled(m)
     if p is None:
         return None
     s = p.inputs["Base Color"]
-    if s.is_linked:
-        return s.links[0].from_node.type
-    return tuple(s.default_value)
+    colour, base, base_img = None, "nodes", None
+    if not s.is_linked:
+        colour, base = tuple(s.default_value), "colour"
+    else:
+        n = s.links[0].from_node
+        if n.type in ("TEX_IMAGE", "TEX_ENVIRONMENT"):
+            alpha = s.links[0].from_socket.identifier != "Color"
+            base = "empty_image" if n.image is None else "image_alpha" if alpha else "image"
+            base_img = n.image.name if n.image is not None else None
+    if not textures:
+        return (colour, base, base_img, None, None, None)
+    try:
+        drawn = picker.pick(m.node_tree)[0].values()
+    except TooComplex:
+        return (colour, base, base_img, "unknown", None, "too_complex")
+    except Exhausted:
+        return (colour, base, base_img, "unknown", None, "group_budget")
+    shown = set()
+    for n in drawn:
+        image = None
+        if n is not None and n.type in ("TEX_IMAGE", "TEX_ENVIRONMENT"):
+            image = n.image
+        shown.add(image.name if image is not None else None)
+    if shown == {None}:
+        return (colour, base, base_img, "viewport_colour", None, None)
+    on = picker.on_objects(m)
+    if on is False:
+        return (colour, base, base_img, "viewport_colour", None, "object_state")
+    if len(shown) > 1:
+        return (colour, base, base_img, "unknown", None, "node_order")
+    image = shown.pop()
+    if on is None:
+        return (colour, base, base_img, "unknown", image, "object_state")
+    return (colour, base, base_img, "image", image, None)
 "#;
+
+/// What `look` says about materials whose picture may not be their
+/// Principled Base Color.
+#[derive(Default)]
+struct NodeColors {
+    /// A sentence and the materials it is about.
+    notes: Vec<(&'static str, Vec<String>)>,
+    /// One entry per material above (material shading only).
+    data: Vec<serde_json::Value>,
+}
 
 /// Workbench colours a material by its viewport colour, which stays grey
 /// when only the node tree's Base Color was set. Shows each unlinked
 /// Principled Base Color instead, and names the materials whose colour comes
-/// from other nodes and so cannot be shown.
+/// from other nodes and so cannot be shown. Material shading (`textures`)
+/// draws each material's active Image Texture node in place of that colour,
+/// whatever feeds Base Color. The picture is predicted from the node tree and
+/// the objects, and named unless it is what is linked straight into Base Color.
 fn node_colors<'py>(
     py: Python<'py>,
     scene: &Obj<'py>,
     saved: &mut Saved<'py>,
     textures: bool,
-) -> PyResult<Vec<String>> {
+) -> PyResult<NodeColors> {
     let scope = PyDict::new(py);
     py.run(BASE_COLOR, Some(&scope), None)?;
-    let Some(base_color) = scope.get_item("base_color")? else {
-        return Ok(Vec::new());
+    let mut out = NodeColors::default();
+    let (Some(describe), Some(picker)) = (scope.get_item("describe")?, scope.get_item("Picker")?)
+    else {
+        return Ok(out);
     };
-    let mut unshown = Vec::new();
+    // One picker per look, so node groups shared by materials are read once.
+    let picker = picker.call1((scene,))?;
     for (name, m) in shown_materials(scene)? {
-        let c = base_color.call1((&m,))?;
-        if let Ok(from) = c.extract::<String>() {
-            if !(textures && from == "TEX_IMAGE") {
-                unshown.push(name);
-            }
-        } else if !c.is_none() {
-            saved.try_set(&m, "diffuse_color", c);
+        let d = describe.call1((&m, &picker, textures))?;
+        if d.is_none() {
+            // No Principled BSDF: nothing to compare the picture with.
+            continue;
         }
+        let colour = d.get_item(0)?;
+        let (base, base_img, shows, image, reason): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (
+            d.get_item(1)?.extract()?,
+            d.get_item(2)?.extract()?,
+            d.get_item(3)?.extract()?,
+            d.get_item(4)?.extract()?,
+            d.get_item(5)?.extract()?,
+        );
+        if !colour.is_none() {
+            saved.try_set(&m, "diffuse_color", colour);
+        }
+        let matches = match shows.as_deref() {
+            Some("image") => base == "image" && base_img == image,
+            Some("viewport_colour") | None => base == "colour",
+            _ => false,
+        };
+        if matches {
+            continue;
+        }
+        let mut item = name.clone();
+        let about = match (shows.as_deref(), base.as_str(), reason.as_deref()) {
+            (Some("image"), ..) => {
+                let input = match (base.as_str(), &base_img) {
+                    ("colour", _) => "unlinked colour".to_string(),
+                    ("image", Some(i)) => format!("image '{i}'"),
+                    ("image_alpha", Some(i)) => format!("Alpha of image '{i}'"),
+                    ("empty_image", _) => "an Image Texture node without an image".to_string(),
+                    _ => "linked from another node, not compared".to_string(),
+                };
+                let shown = image.as_deref().unwrap_or_default();
+                item = format!("{name} shows image '{shown}' (Base Color: {input})");
+                "Predicted from the nodes: material shading draws each material's active Image \
+                 Texture node, whatever feeds Base Color (shading=rendered shows the shader)"
+            }
+            (None, ..) | (Some("viewport_colour"), "nodes", _) => {
+                "Shown in their viewport colour (Base Color comes from other nodes)"
+            }
+            (Some("viewport_colour"), _, Some(_)) => {
+                "Shown in their viewport colour (their objects have no UV map, or a display type \
+                 below Textured)"
+            }
+            (Some("viewport_colour"), "empty_image", _) => {
+                "Shown in their viewport colour (their Base Color Image Texture node has no image)"
+            }
+            (Some("viewport_colour"), ..) => {
+                "Shown in their viewport colour (their Base Color image is not the active Image \
+                 Texture node)"
+            }
+            (_, _, Some("object_state")) => {
+                "Could not confirm that all objects with these materials show the active image: \
+                 one without a UV map or with a display type below Textured shows the viewport \
+                 colour"
+            }
+            (_, _, Some("too_complex")) => {
+                "Too complex to tell which image node, if any, material shading draws (node groups \
+                 nested over 100 deep, or over 64 possible outcomes)"
+            }
+            (_, _, Some("group_budget")) => {
+                "Not checked which image node, if any, material shading draws: this look already \
+                 read its limit of 1024 node groups"
+            }
+            _ => {
+                "Several nodes could be the one material shading uses, and look could not tell which \
+                 image, if any, it shows"
+            }
+        };
+        match out.notes.iter_mut().find(|(a, _)| *a == about) {
+            Some((_, items)) => items.push(item),
+            None => out.notes.push((about, vec![item])),
+        }
+        let Some(shows) = shows else { continue };
+        let mut entry = serde_json::json!({"material": name, "shows": shows, "base_color": base});
+        for (key, value) in [
+            ("image", image),
+            ("base_image", base_img),
+            ("reason", reason),
+        ] {
+            if let Some(v) = value {
+                entry[key] = v.into();
+            }
+        }
+        out.data.push(entry);
     }
-    Ok(unshown)
+    Ok(out)
+}
+
+/// Joins names for a note, at most 12 of them.
+fn name_list(names: &[String]) -> String {
+    let mut s = names
+        .iter()
+        .take(12)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 12 {
+        s.push_str(&format!(", and {} more", names.len() - 12));
+    }
+    s
 }
 
 fn material_ids<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<Vec<serde_json::Value>> {
@@ -705,6 +997,24 @@ fn shoot<'py>(
     // starting the render pipeline for every view. A crop needs the render
     // border, which only the render pipeline honours.
     let offscreen = !viewport && !background && !shaded && crop.is_none();
+    // Hidden first, so the shading notes below leave out the objects this
+    // hides. The views reuse the targets resolved here.
+    let mut isolated = None;
+    if a.isolate
+        && !a.targets.is_empty()
+        && matches!(
+            view,
+            LookView::Camera
+                | LookView::Pose
+                | LookView::Section
+                | LookView::Angles
+                | LookView::Frames
+        )
+    {
+        let targets = pick_targets(py, &a.targets)?;
+        isolate(scene, &targets, saved, offscreen)?;
+        isolated = Some(targets);
+    }
     let mut note = String::new();
     let mut data = serde_json::Map::new();
     if !viewport && as_png {
@@ -776,12 +1086,12 @@ fn shoot<'py>(
                     }
                 }
                 if matches!(other, Shading::Solid | Shading::Material) {
-                    let unshown = node_colors(py, scene, saved, other == Shading::Material)?;
-                    if !unshown.is_empty() {
-                        note.push_str(&format!(
-                            " Shown in their viewport colour (Base Color comes from other nodes): {}.",
-                            unshown.join(", ")
-                        ));
+                    let found = node_colors(py, scene, saved, other == Shading::Material)?;
+                    for (about, items) in &found.notes {
+                        note.push_str(&format!(" {about}: {}.", name_list(items)));
+                    }
+                    if !found.data.is_empty() {
+                        data.insert("material_preview".into(), found.data.into());
                     }
                 }
                 if other == Shading::MaterialId {
@@ -953,7 +1263,7 @@ fn shoot<'py>(
             set_scene_aspect(saved)?;
             clip_scene_camera(saved)?;
             if a.labels || a.shading == Shading::Wireframe {
-                label_targets = pick_targets(py, &a.targets)?;
+                label_targets = resolved(py, &a.targets, &mut isolated)?;
             }
             if a.shading == Shading::Wireframe
                 && let Some(b) = bounds(py, &label_targets)?
@@ -992,7 +1302,7 @@ fn shoot<'py>(
             clip_temp(cam)?;
             set_scene_aspect(saved)?;
             if a.labels || a.shading == Shading::Wireframe {
-                label_targets = pick_targets(py, &a.targets)?;
+                label_targets = resolved(py, &a.targets, &mut isolated)?;
             }
             if a.shading == Shading::Wireframe
                 && let Some(b) = bounds(py, &label_targets)?
@@ -1034,10 +1344,7 @@ fn shoot<'py>(
         }
         LookView::Section => {
             let section = a.section.as_ref().expect("checked by effective_view");
-            let targets = pick_targets(py, &a.targets)?;
-            if a.isolate && !a.targets.is_empty() {
-                isolate(scene, &targets, saved, offscreen)?;
-            }
+            let targets = resolved(py, &a.targets, &mut isolated)?;
             let corners = bounds(py, &targets)?.map(|b| b.corners).unwrap_or_default();
             let f = section_frame(&corners, section.point, section.normal).map_err(invalid)?;
             let cam = TempCamera::new(py, scene)?;
@@ -1243,10 +1550,7 @@ fn shoot<'py>(
             );
         }
         LookView::Angles | LookView::Frames => {
-            let targets = pick_targets(py, &a.targets)?;
-            if a.isolate && !a.targets.is_empty() {
-                isolate(scene, &targets, saved, offscreen)?;
-            }
+            let targets = resolved(py, &a.targets, &mut isolated)?;
             let Some(b) = bounds(py, &targets)? else {
                 return Err(invalid(
                     "nothing to look at: the scene has no visible objects",
@@ -1442,7 +1746,7 @@ fn isolate<'py>(
     saved: &mut Saved<'py>,
     offscreen: bool,
 ) -> PyResult<()> {
-    let keep: Vec<String> = targets
+    let keep: std::collections::HashSet<String> = targets
         .iter()
         .filter_map(|t| t.string("name").ok())
         .collect();
@@ -1450,14 +1754,28 @@ fn isolate<'py>(
         if !keep.contains(&o.string("name")?)
             && !matches!(o.string("type")?.as_str(), "LIGHT" | "CAMERA")
         {
-            saved.set(&o, "hide_render", true)?;
+            if !o.b("hide_render")? {
+                saved.set(&o, "hide_render", true)?;
+            }
             // The offscreen drawing follows the viewport's flag.
-            if offscreen {
+            if offscreen && !o.b("hide_viewport")? {
                 saved.set(&o, "hide_viewport", true)?;
             }
         }
     }
     Ok(())
+}
+
+/// The targets: those already resolved for isolation, else resolved now.
+fn resolved<'py>(
+    py: Python<'py>,
+    names: &[String],
+    cached: &mut Option<Vec<Obj<'py>>>,
+) -> Result<Vec<Obj<'py>>, crate::error::OpErr> {
+    match cached.take() {
+        Some(t) => Ok(t),
+        None => pick_targets(py, names),
+    }
 }
 
 /// For sheets whose targets name views: the objects to label are all the
