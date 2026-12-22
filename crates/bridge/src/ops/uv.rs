@@ -10,9 +10,9 @@ use crate::px::{
 use crate::{kwargs, lookup};
 use bmcp_geom::{
     analyze, island_directions, normal_sums, planar_basis, planar_uvs, rotate_islands, spread,
-    texel_density, transform_uvs, uv_audit, uv_islands,
+    texel_density, transform_uvs, uv_audit, uv_islands, uv_overlaps_checked,
 };
-use bmcp_proto::{Reply, UvArgs, UvMethod};
+use bmcp_proto::{FailKind, Failure, Reply, UvArgs, UvMethod};
 use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -413,6 +413,9 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
     let mut report = Vec::new();
     let mut problems = 0usize;
     for o in objs.iter().take(500) {
+        if crate::runtime::cancelled() {
+            return Err(audit_cancelled());
+        }
         let name = o.string("name")?;
         if o.string("mode").unwrap_or_default() == "EDIT" {
             let _ = o.call_method0("update_from_editmode");
@@ -443,6 +446,7 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
         let has_custom = mesh.b("has_custom_normals").unwrap_or(false);
         let corners = corner_normal_stats(&mesh);
         let mut issues = Vec::new();
+        let (mut coverage, mut outside) = (0.0, false);
         let mut entry = Map::new();
         entry.insert("object".into(), json!(name));
         entry.insert("faces".into(), json!(faces));
@@ -475,9 +479,7 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
                 if u.flipped_faces > 0 {
                     issues.push(format!("{} mirrored UV faces", u.flipped_faces));
                 }
-                if u.coverage > 1.0001 {
-                    issues.push("UV area above 1: tiling or overlaps".into());
-                }
+                (coverage, outside) = (u.coverage, u.islands_outside > 0);
                 lines.push(format!(
                     "{name}: layer {}{}, {faces} faces, {} islands, coverage {}%",
                     entry["layer"].as_str().unwrap_or_default(),
@@ -501,17 +503,25 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
         if data.uv.is_some() {
             let co = world_points(o, &data.co)?;
             let unit = (unit_scale, unit_label);
+            let tris = loop_triangles(&mesh)?;
             texel_and_direction(
                 a,
                 o,
                 &data,
                 &co,
-                &loop_triangles(&mesh)?,
+                &tris,
                 unit,
                 &mut entry,
                 &mut issues,
                 lines.last_mut(),
             )?;
+            let found = overlap_report(&data, &tris, &mut entry, &mut issues, lines.last_mut())?;
+            // Area above 1 is explained by UVs outside the square, or by
+            // overlaps found that add up to the excess.
+            let explained = found.is_some_and(|area| outside || coverage - area <= 1.0001);
+            if coverage > 1.0001 && !explained {
+                issues.push("UV area above 1: tiling or overlaps".into());
+            }
         }
         entry.insert("has_custom_normals".into(), json!(has_custom));
         if let Some((smooth, flat)) = corners {
@@ -544,6 +554,123 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
         data: Some(json!({"objects": report})),
         blobs: Vec::new(),
     })
+}
+
+/// Longest lists of overlapping pairs and self overlaps in a reply.
+const OVERLAP_LIST: usize = 20;
+
+fn audit_cancelled() -> OpErr {
+    OpErr::Fail(Failure::new(FailKind::Cancelled, "uv audit was cancelled"))
+}
+
+/// Share of the 0-1 square as a percentage for a sentence.
+fn percent(area: f64) -> String {
+    if area > 0.0 && area * 100.0 < 0.0005 {
+        "<0.001".to_string()
+    } else {
+        num(area * 100.0)
+    }
+}
+
+/// Says that stacked copies may be meant, without exempting them.
+const STACKING_ADVISORY: &str = "advisory: stacked, mirrored or folded copies can be deliberate (shared texture space), and this check cannot tell; every detected overlap counts as a finding. Bakes and lightmaps need them apart";
+
+/// Real UV overlaps for audit: every intersection with area, between
+/// islands and inside one, is an issue, whatever made it. Areas are
+/// pairwise sums, never union areas. Returns their total when the whole
+/// layer was compared.
+fn overlap_report(
+    data: &bmcp_geom::MeshData,
+    tris: &[i32],
+    entry: &mut Map<String, Value>,
+    issues: &mut Vec<String>,
+    line: Option<&mut String>,
+) -> Result<Option<f64>, OpErr> {
+    let Some(o) = uv_overlaps_checked(data, tris, None, &mut crate::runtime::cancelled) else {
+        return Ok(None);
+    };
+    if o.cancelled {
+        return Err(audit_cancelled());
+    }
+    let sum = |list: &[bmcp_geom::IslandOverlap]| list.iter().fold(0.0, |a, x| a + x.pairwise_area);
+    entry.insert(
+        "uv_overlap".into(),
+        json!({
+            "complete": o.complete(),
+            "incomplete_reason": o.incomplete,
+            "valid_triangles": o.valid_triangles,
+            "unchecked_triangles": o.unchecked_triangles,
+            "overlapping_pairs": o.overlaps.len(),
+            "self_overlapping_islands": o.self_overlaps.len(),
+            "pairwise_overlap_area": o.pairwise_overlap_area,
+            "pairs": o.overlaps.iter().take(OVERLAP_LIST).map(|x| json!({
+                "islands": [x.faces.0, x.faces.1],
+                "pairwise_area": x.pairwise_area,
+            })).collect::<Vec<_>>(),
+            "self_overlaps": o.self_overlaps.iter().take(OVERLAP_LIST).map(|x| json!({
+                "island": x.faces.0,
+                "pairwise_area": x.pairwise_area,
+            })).collect::<Vec<_>>(),
+            "list_limit": OVERLAP_LIST,
+            "pairs_listed": o.overlaps.len().min(OVERLAP_LIST),
+            "pairs_truncated": o.overlaps.len() > OVERLAP_LIST,
+            "self_overlaps_listed": o.self_overlaps.len().min(OVERLAP_LIST),
+            "self_overlaps_truncated": o.self_overlaps.len() > OVERLAP_LIST,
+            "islands_named_by": "lowest face index",
+            "areas": "pairwise: triangle-pair intersection areas summed, so spots under three or more layers count more than once; not union areas. On an incomplete scan, only what was found",
+            "compared": "Blender's triangles in raw UV coordinates: UDIM tiles and wrapped repeats are not folded together",
+        }),
+    );
+    // A stopped scan bounds the counts from below; the rounded area is only
+    // what was found.
+    let (floor, areas) = if o.complete() {
+        ("", "pairwise overlap areas sum to")
+    } else {
+        (
+            "at least ",
+            "pairwise overlap areas found so far sum to approximately",
+        )
+    };
+    if !o.overlaps.is_empty() {
+        issues.push(format!(
+            "UV overlaps: {floor}{} island pair(s); their {areas} {}% of the UV square",
+            o.overlaps.len(),
+            percent(sum(&o.overlaps))
+        ));
+    }
+    if !o.self_overlaps.is_empty() {
+        issues.push(format!(
+            "{floor}{} UV island(s) overlap themselves; {areas} {}% of the UV square",
+            o.self_overlaps.len(),
+            percent(sum(&o.self_overlaps))
+        ));
+    }
+    if let Some(why) = &o.incomplete {
+        issues.push(format!("UV overlap check incomplete: {why}"));
+    }
+    // Lists are cut to the largest OVERLAP_LIST; the counts and areas
+    // above cover every overlap found. Separate from an incomplete scan.
+    let mut notes = Vec::new();
+    for (count, what) in [
+        (o.overlaps.len(), "overlapping island pairs"),
+        (o.self_overlaps.len(), "self-overlapping islands"),
+    ] {
+        if count > OVERLAP_LIST {
+            notes.push(format!(
+                "list truncated: shows the {OVERLAP_LIST} largest of {count} {what}; all {count} count in the totals"
+            ));
+        }
+    }
+    if !o.overlaps.is_empty() || !o.self_overlaps.is_empty() {
+        notes.push(STACKING_ADVISORY.to_string());
+    }
+    if !notes.is_empty() {
+        if let Some(line) = line {
+            line.push_str(&format!("; {}", notes.join("; ")));
+        }
+        entry.insert("notes".into(), json!(notes));
+    }
+    Ok(o.complete().then_some(o.pairwise_overlap_area))
 }
 
 /// Tolerance on texture direction that audit and align report against.
