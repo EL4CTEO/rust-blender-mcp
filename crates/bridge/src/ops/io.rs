@@ -298,6 +298,22 @@ fn typed_options(
     Ok(out)
 }
 
+/// The object types a format writes as meshes, and what an object needs to
+/// be written: glTF skips objects without faces, OBJ those without vertices,
+/// the others write even an empty mesh. Text and surfaces become meshes in
+/// every format but Alembic, curves in all but USD and Alembic (which keep
+/// them as curves), metaballs in all but glTF.
+fn mesh_kinds(ext: &str) -> (&'static [&'static str], &'static str) {
+    const ALL: &[&str] = &["MESH", "CURVE", "FONT", "SURFACE", "META"];
+    match ext {
+        "glb" | "gltf" => (&["MESH", "CURVE", "FONT", "SURFACE"], "faces"),
+        "obj" => (ALL, "vertices"),
+        "usd" | "usdc" | "usda" | "usdz" => (&["MESH", "FONT", "SURFACE", "META"], "any"),
+        "abc" => (&["MESH", "META"], "any"),
+        _ => (ALL, "any"),
+    }
+}
+
 /// Helpers for verify_reimport: what an export should contain, and a
 /// scratch import that removes every datablock it brought in.
 const VERIFY: &CStr = cr#"
@@ -320,26 +336,37 @@ def ids():
                 out[i.as_pointer()] = i
     return out
 
-def geometry(objs, evaluated):
-    """Mesh objects, triangles and materials used by faces."""
-    dg = bpy.context.evaluated_depsgraph_get() if evaluated else None
+def geometry(objs, evaluated, kinds=("MESH",), needs="any"):
+    """Objects written as meshes, their triangles and the materials their
+    faces use. kinds are the object types the format writes as meshes;
+    curves, text, surfaces and metaballs have no mesh of their own, so they
+    are always measured evaluated. needs is what an object must have to be
+    written: "faces", "vertices" or "any"."""
+    dg = None
     count = tris = 0
     mats = set()
     for o in objs:
-        if o.type != "MESH":
+        if o.type not in kinds:
             continue
-        src = o.evaluated_get(dg) if dg else o
-        me = src.to_mesh() if dg else o.data
-        count += 1
-        tris += len(me.loops) - 2 * len(me.polygons)
-        idx = [0] * len(me.polygons)
-        me.polygons.foreach_get("material_index", idx)
-        slots = src.material_slots
-        for i in set(idx):
-            if i < len(slots) and slots[i].material is not None:
-                mats.add(slots[i].material.name)
-        if dg:
-            src.to_mesh_clear()
+        live = evaluated or o.type != "MESH"
+        if live and dg is None:
+            dg = bpy.context.evaluated_depsgraph_get()
+        src = o.evaluated_get(dg) if live else o
+        me = src.to_mesh() if live else o.data
+        try:
+            if me is None or (needs == "faces" and not me.polygons) or (needs == "vertices" and not me.vertices):
+                continue
+            count += 1
+            tris += len(me.loops) - 2 * len(me.polygons)
+            idx = [0] * len(me.polygons)
+            me.polygons.foreach_get("material_index", idx)
+            slots = src.material_slots
+            for i in set(idx):
+                if i < len(slots) and slots[i].material is not None:
+                    mats.add(slots[i].material.name)
+        finally:
+            if live:
+                src.to_mesh_clear()
     return count, tris, len(mats)
 
 def begin(name):
@@ -527,10 +554,11 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             all.clone()
         };
         update(py);
+        let (kinds, needs) = mesh_kinds(&ext);
         let expected = helpers
             .get_item("geometry")?
             .ok_or_else(|| invalid("the verify helper is missing"))?
-            .call1((exported, applied))
+            .call1((exported, applied, kinds.to_vec(), needs))
             .map_err(|e| invalid(format!("verify_reimport failed: {}", describe(py, &e))))?;
         Some((helpers, geometry_json(&expected)?))
     } else {
