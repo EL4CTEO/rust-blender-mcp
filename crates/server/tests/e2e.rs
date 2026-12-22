@@ -6453,6 +6453,76 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn set_geometry_keeps_uvs_assigns_the_material_and_refuses_shape_keys() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for n in ('G_Old', 'G_New'):\n    D.materials.new(n)\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'G_Mesh'\nC.object.data.materials.append(D.materials['G_Old'])\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'G_Keys'\nC.object.shape_key_add(name='Basis')"}),
+    );
+    // The second face repeats the first: validation removes it, and the
+    // other faces keep their UVs.
+    let quad = json!([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]);
+    let set = |object: &str| {
+        json!({"op": "set_geometry", "objects": [object], "verts": quad,
+               "faces": [[0, 1, 2], [1, 2, 0], [0, 2, 3]], "material": "G_New",
+               "uvs": [[0, 0], [1, 0], [1, 1], [1, 0], [1, 1], [0, 0], [0, 0], [1, 1], [0, 1]]})
+    };
+    let out = mcp.ok("mesh_edit", set("G_Mesh"));
+    assert!(out.text.contains("2 faces"), "{}", out.text);
+    let state = mcp.ok(
+        "exec",
+        json!({"code": "m = D.objects['G_Mesh'].data\n\
+print('STATE', {m.materials[p.material_index].name for p in m.polygons}, [[int(x) for x in u.vector] for u in m.uv_layers.active.uv])",
+               "read_only": true}),
+    );
+    assert!(
+        state
+            .text
+            .contains("STATE {'G_New'} [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]"),
+        "{}",
+        state.text
+    );
+    let keys = mcp.call("mesh_edit", set("G_Keys"));
+    assert!(
+        keys.error && keys.text.contains("has shape keys"),
+        "{}",
+        keys.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A collection kept in the view layer below an excluded one is exported.
+#[test]
+#[ignore = "needs Blender installed"]
+fn export_counts_a_kept_collection_below_an_excluded_one() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+p, k = D.collections.new('K_Parent'), D.collections.new('K_Child')\n\
+C.scene.collection.children.link(p)\np.children.link(k)\n\
+for c, n in ((p, 'K_Out'), (k, 'K_In')):\n    bpy.ops.mesh.primitive_cube_add()\n    o = C.object\n    o.name = n\n    \
+for u in list(o.users_collection):\n        u.objects.unlink(o)\n    c.objects.link(o)\n\
+lc = C.view_layer.layer_collection.children['K_Parent']\nlc.exclude = True\nlc.children['K_Child'].exclude = False"}),
+    );
+    let path = std::env::temp_dir().join(format!("bmcp_e2e_kept_{}.obj", std::process::id()));
+    let out = mcp.ok(
+        "file",
+        json!({"action": "export", "path": path.to_string_lossy(), "verify_reimport": true}),
+    );
+    assert_eq!(out.data["objects"], 1, "{}", out.text);
+    assert_eq!(out.data["left_out"][0]["name"], "K_Out", "{}", out.text);
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    std::fs::remove_file(&path).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn export_reports_the_objects_a_format_leaves_out() {
     let mut mcp = Mcp::start_with(&["--factory-startup"]);
     mcp.ok("session", json!({"action": "launch", "headless": true}));

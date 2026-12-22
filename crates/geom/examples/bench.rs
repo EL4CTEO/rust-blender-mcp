@@ -4,7 +4,7 @@
 //!
 //!     cargo run --release -p bmcp-geom --example bench [grid side]
 
-use bmcp_geom::{MeshData, analyze, pixels, uv_audit, uv_islands};
+use bmcp_geom::{MeshData, analyze, pixels, uv_audit, uv_islands, uv_overlaps};
 use std::time::Instant;
 
 fn grid(n: usize) -> MeshData {
@@ -81,6 +81,19 @@ fn main() {
         "uv_islands: {} faces, last island {}",
         islands.len(),
         islands.iter().max().unwrap()
+    );
+    // Two triangles per quad, as Blender splits them.
+    let tris: Vec<i32> = (0..(n * n) as i32)
+        .flat_map(|f| [0, 1, 2, 0, 2, 3].map(|c| f * 4 + c))
+        .collect();
+    let laps = timed("uv_overlaps", || uv_overlaps(&m, &tris)).unwrap();
+    println!(
+        "uv_overlaps: {} triangles, {} pairs, {} self, area {:.9}, {:?}",
+        laps.valid_triangles,
+        laps.overlaps.len(),
+        laps.self_overlaps.len(),
+        laps.pairwise_overlap_area,
+        laps.incomplete
     );
     let bytes: Vec<u8> =
         m.co.iter()
