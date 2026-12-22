@@ -645,6 +645,267 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     })
 }
 
+/// Helpers for a non-.blend import into a requested collection.
+///
+/// `destination` resolves an existing collection and refuses one the active
+/// scene does not reach (another scene's, one linked nowhere), a rigid body
+/// world's and a library's. Importers link into the active collection: when
+/// that one is linked from a library, `activate` switches to the scene
+/// collection for the importer. `restore` puts the user's active collection
+/// back by its path from the root, because a collection linked in several
+/// places has one layer collection for each. (Blender never leaves an
+/// excluded collection active.)
+///
+/// `place` runs after the importer. New objects and collections are found by
+/// identity against `snapshot`. One pass over every collection's children and
+/// objects indexes the parents of new collections and the holders of new
+/// objects. A new item the importer linked into a collection of the active
+/// scene goes into the destination (linked there before its old link goes);
+/// a new collection inside another placed one keeps that nesting instead.
+/// Links stay in new collections that are not placed (loose ones), in
+/// collections another scene also reaches, and in those of a rigid body
+/// world. Items the active scene never reached are left as imported. Object
+/// parents are not touched.
+const PLACE: &CStr = cr#"
+import bpy
+
+def name_limit():
+    return bpy.types.ID.bl_rna.properties["name"].length_max - 1
+
+def _reach(scene):
+    out = {scene.collection.as_pointer()}
+    out.update(c.as_pointer() for c in scene.collection.children_recursive)
+    return out
+
+def _physics():
+    out = {}
+    for s in bpy.data.scenes:
+        w = s.rigidbody_world
+        for c in (w.collection, w.constraints) if w else ():
+            if c is not None:
+                out.setdefault(c.as_pointer(), s.name)
+    return out
+
+def destination(name):
+    scene = bpy.context.scene
+    if name == scene.collection.name:
+        return scene.collection, None
+    c = bpy.data.collections.get(name)
+    if c is None:
+        return None, None
+    if not c.is_editable:
+        return None, f"collection '{name}' is linked from a library and cannot hold imported objects"
+    p = c.as_pointer()
+    owner = _physics().get(p)
+    if owner is not None:
+        return None, (f"collection '{name}' belongs to the rigid body world of scene "
+                      f"'{owner}' and cannot hold imported objects")
+    if p in _reach(scene):
+        return c, None
+    others = [s.name for s in bpy.data.scenes if s != scene and p in _reach(s)]
+    if others:
+        where = ", ".join(f"'{n}'" for n in others)
+        return None, f"collection '{name}' is in scene {where}, not in the active scene '{scene.name}'"
+    return None, (f"collection '{name}' is not in any scene; link it into the active scene "
+                  f"'{scene.name}' first")
+
+def _active_path(vl):
+    active = vl.active_layer_collection.as_pointer()
+    stack = [(vl.layer_collection, ())]
+    while stack:
+        lc, path = stack.pop()
+        if lc.as_pointer() == active:
+            return path
+        stack.extend((k, path + (k.collection.as_pointer(),)) for k in lc.children)
+    return None
+
+def activate():
+    vl = bpy.context.view_layer
+    path = _active_path(vl)
+    if not vl.active_layer_collection.collection.is_editable:
+        vl.active_layer_collection = vl.layer_collection
+    return path
+
+def restore(path):
+    vl = bpy.context.view_layer
+    if _active_path(vl) == path:
+        return
+    lc = vl.layer_collection
+    for p in path:
+        lc = next((k for k in lc.children if k.collection.as_pointer() == p), None)
+        if lc is None:
+            raise RuntimeError("it is no longer in the view layer")
+    vl.active_layer_collection = lc
+    if _active_path(vl) != path:
+        raise RuntimeError("Blender did not make it active again")
+
+def snapshot():
+    return ({o.as_pointer() for o in bpy.data.objects},
+            {c.as_pointer() for c in bpy.data.collections})
+
+def place(before, dest):
+    old_o, old_c = before
+    dp = dest.as_pointer()
+    scene = bpy.context.scene
+    reach = _reach(scene)
+    keep = set(_physics()).union(*(_reach(s) for s in bpy.data.scenes if s != scene))
+    new_c = [c for c in bpy.data.collections if c.as_pointer() not in old_c]
+    new_cp = {c.as_pointer() for c in new_c}
+    new_o = [o for o in bpy.data.objects if o.as_pointer() not in old_o]
+    new_op = {o.as_pointer() for o in new_o}
+    parents, holders = {}, {}
+    for h in [s.collection for s in bpy.data.scenes] + list(bpy.data.collections):
+        if new_cp:
+            for c in h.children:
+                if c.as_pointer() in new_cp:
+                    parents.setdefault(c.as_pointer(), []).append(h)
+        if new_op:
+            for o in h.objects:
+                if o.as_pointer() in new_op:
+                    holders.setdefault(o.as_pointer(), []).append(h)
+
+    def in_scene(hs):
+        return [h for h in hs if h.as_pointer() not in new_cp and h.as_pointer() in reach]
+
+    moved = [(c, in_scene(parents.get(c.as_pointer(), ()))) for c in new_c]
+    moved = [(c, olds) for c, olds in moved if olds]
+    below = set()
+    stack = [k for c, _ in moved for k in c.children]
+    while stack:
+        k = stack.pop()
+        if k.as_pointer() not in below:
+            below.add(k.as_pointer())
+            stack.extend(k.children)
+    top = [c for c, _ in moved if c.as_pointer() not in below]
+    inside = {c.as_pointer() for c in top} | below
+    stay = inside | keep
+    for c, olds in moved:
+        if c.as_pointer() not in below and not any(h.as_pointer() == dp for h in olds):
+            dest.children.link(c)
+        for h in olds:
+            if h.as_pointer() != dp and h.as_pointer() not in stay:
+                h.children.unlink(c)
+    for o in new_o:
+        hs = holders.get(o.as_pointer(), [])
+        olds = [h for h in in_scene(hs) if h.as_pointer() not in inside]
+        if not olds:
+            continue
+        if not any(h.as_pointer() == dp or h.as_pointer() in inside for h in hs):
+            dest.objects.link(o)
+        for h in olds:
+            if h.as_pointer() != dp and h.as_pointer() not in keep:
+                h.objects.unlink(o)
+    held = {o.as_pointer() for o in dest.all_objects}
+    placed = [o.name for o in new_o if o.as_pointer() in held]
+    left = [o.name for o in new_o if o.as_pointer() not in held]
+    return placed, [c.name for c in top], left
+"#;
+
+/// Runs a non-.blend importer and moves what it added into `name`. The
+/// destination is checked before anything changes. On a failure the
+/// operation's transaction (`ops::transaction`, or an atomic batch) undoes
+/// what was done so far, including a destination this call created, when
+/// Blender's undo allows it.
+fn import_into(
+    py: Python<'_>,
+    op_path: &str,
+    kw: &Bound<'_, PyDict>,
+    path: &str,
+    name: &str,
+) -> OpResult {
+    if name.trim().is_empty() {
+        return Err(invalid("collection must name a collection"));
+    }
+    if name.contains('\0') {
+        return Err(invalid("collection must not contain a NUL character"));
+    }
+    let helpers = PyDict::new(py);
+    py.run(PLACE, Some(&helpers), None)?;
+    let helper = |f: &str| {
+        helpers
+            .get_item(f)?
+            .ok_or_else(|| invalid("the import helper is missing"))
+    };
+    let limit: usize = helper("name_limit")?.call0()?.extract()?;
+    if name.len() > limit {
+        return Err(invalid(format!(
+            "collection is {} bytes long; Blender names hold at most {limit}",
+            name.len()
+        )));
+    }
+    let (found, refusal): (Option<Obj<'_>>, Option<String>) =
+        helper("destination")?.call1((name,))?.extract()?;
+    if let Some(why) = refusal {
+        return Err(invalid(why));
+    }
+    let (dest, made) = match found {
+        Some(c) => (c, false),
+        None => (ensure_collection(py, name)?, true),
+    };
+    let before = helper("snapshot")?.call0()?;
+    let place = helper("place")?;
+    let active = helper("activate")?.call0()?;
+    let outcome = call_op(py, op_path, kw).and_then(|()| {
+        place
+            .call1((before, &dest))
+            .and_then(|r| r.extract::<(Vec<String>, Vec<String>, Vec<String>)>())
+            .map_err(|e| {
+                invalid(format!(
+                    "imported {path}, but moving it into collection '{name}' failed: {}",
+                    describe(py, &e)
+                ))
+            })
+    });
+    let restored = helper("restore")?.call1((active,));
+    let (placed, kept, left) = match (outcome, restored) {
+        (Ok(names), Ok(_)) => names,
+        (Err(e), Ok(_)) => return Err(e),
+        (Ok(_), Err(r)) => {
+            return Err(invalid(format!(
+                "imported {path}, but restoring the active collection failed: {}",
+                describe(py, &r)
+            )));
+        }
+        (Err(e), Err(r)) => {
+            return Err(invalid(format!(
+                "{}; restoring the active collection also failed: {}",
+                e.message(py),
+                describe(py, &r)
+            )));
+        }
+    };
+    let dest_name = dest.string("name")?;
+    let mut text = format!(
+        "Imported {} object(s) from {path} into collection '{dest_name}'.",
+        placed.len()
+    );
+    if !kept.is_empty() {
+        text.push_str(&format!(
+            " The file's collection(s) {} are inside it.",
+            kept.join(", ")
+        ));
+    }
+    if !left.is_empty() {
+        text.push_str(&format!(
+            " {} new object(s) outside the scene were left as imported: {}.",
+            left.len(),
+            left.join(", ")
+        ));
+    }
+    Ok(Reply {
+        text,
+        data: Some(json!({
+            "path": path,
+            "collection": dest_name,
+            "created": made,
+            "objects": placed,
+            "collections": kept,
+            "left_out": left,
+        })),
+        ..Default::default()
+    })
+}
+
 pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
     if !Path::new(&a.path).is_file() {
         return Err(invalid(format!("file not found: {}", a.path)));
@@ -723,12 +984,20 @@ pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
             "cannot import '.{ext}'. Supported: glb, gltf, fbx, obj, stl, ply, usd, usdc, usda, usdz, abc, svg, blend"
         )));
     };
+    if a.link || !a.objects.is_empty() || !a.collections.is_empty() {
+        return Err(invalid(format!(
+            "link, objects and collections only apply to .blend imports; '.{ext}' imports everything in the file"
+        )));
+    }
     let op = bpy.g("ops")?.path(op_path)?;
     let mut base = Map::new();
     base.insert("filepath".into(), json!(a.path));
     let kw = op_kwargs(py, &op, &base, &a.options)?;
-    call_op(py, op_path, &kw)?;
-    Ok(Reply::text(format!("Imported {}.", a.path)))
+    let Some(name) = &a.collection else {
+        call_op(py, op_path, &kw)?;
+        return Ok(Reply::text(format!("Imported {}.", a.path)));
+    };
+    import_into(py, op_path, &kw, &a.path, name)
 }
 
 pub(crate) fn require_blend(path: &Option<String>) -> Result<&str, OpErr> {
