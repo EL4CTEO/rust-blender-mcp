@@ -101,6 +101,14 @@ struct Opts {
         hide_env_values = true
     )]
     polypizza_key: Option<String>,
+    /// Meshy API key, needed to enable the Meshy generation tool.
+    #[arg(
+        long,
+        env = "BMCP_MESHY_API_KEY",
+        global = true,
+        hide_env_values = true
+    )]
+    meshy_api_key: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -178,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
         asset_keys: assets::AssetKeys {
             sketchfab: nonblank(&cli.opts.sketchfab_token),
             polypizza: nonblank(&cli.opts.polypizza_key),
+            meshy: nonblank(&cli.opts.meshy_api_key),
         },
     };
     let sessions = Arc::new(Sessions::new(cfg));

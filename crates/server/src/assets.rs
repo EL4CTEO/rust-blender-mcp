@@ -2,6 +2,7 @@
 //! Sketchfab and Poly Pizza (models) in their own modules. Search and
 //! download. Network access lives here in the server, never inside Blender.
 
+pub mod meshy;
 pub mod polypizza;
 pub mod sketchfab;
 
@@ -44,6 +45,7 @@ impl AssetSource {
 pub struct AssetKeys {
     pub sketchfab: Option<String>,
     pub polypizza: Option<String>,
+    pub meshy: Option<String>,
 }
 
 impl AssetKeys {
@@ -54,6 +56,7 @@ impl AssetKeys {
         Self {
             sketchfab: self.sketchfab.clone().or(saved.sketchfab),
             polypizza: self.polypizza.clone().or(saved.polypizza),
+            meshy: self.meshy.clone(),
         }
     }
 }
@@ -64,6 +67,7 @@ impl std::fmt::Debug for AssetKeys {
         f.debug_struct("AssetKeys")
             .field("sketchfab", &shown(&self.sketchfab))
             .field("polypizza", &shown(&self.polypizza))
+            .field("meshy", &shown(&self.meshy))
             .finish()
     }
 }
@@ -96,7 +100,11 @@ impl AssetKind {
 
 /// Environment variables that hold library credentials. They are removed from
 /// the environment of every Blender this server starts.
-pub const KEY_VARS: [&str; 2] = ["BMCP_SKETCHFAB_TOKEN", "BMCP_POLYPIZZA_KEY"];
+pub const KEY_VARS: [&str; 3] = [
+    "BMCP_SKETCHFAB_TOKEN",
+    "BMCP_POLYPIZZA_KEY",
+    "BMCP_MESHY_API_KEY",
+];
 
 /// Plain requests: HTTPS only, redirects followed.
 fn agent() -> &'static ureq::Agent {
@@ -112,13 +120,22 @@ fn auth_agent() -> &'static ureq::Agent {
 }
 
 fn build_agent(max_redirects: u32) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    build_agent_with_https(max_redirects, true)
+}
+
+fn build_agent_with_https(max_redirects: u32, https_only: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .user_agent(concat!("rust-blender-mcp/", env!("CARGO_PKG_VERSION")))
         .timeout_global(Some(Duration::from_secs(600)))
-        .https_only(true)
-        .max_redirects(max_redirects)
-        .build()
-        .into()
+        .https_only(https_only)
+        .max_redirects(max_redirects);
+    #[cfg(test)]
+    let config = if https_only {
+        config
+    } else {
+        config.proxy(None)
+    };
+    config.build().into()
 }
 
 /// GET through the agent that fits the headers. With credentials, anything
@@ -231,6 +248,15 @@ fn download(
     expected: Option<u64>,
     headers: &[(&str, &str)],
 ) -> anyhow::Result<()> {
+    download_with(dest, expected, || call(url, headers))
+        .with_context(|| format!("downloading {}", redact(url)))
+}
+
+fn download_with(
+    dest: &Path,
+    expected: Option<u64>,
+    fetch: impl FnOnce() -> anyhow::Result<ureq::http::Response<ureq::Body>>,
+) -> anyhow::Result<()> {
     if let (Ok(meta), Some(size)) = (std::fs::metadata(dest), expected)
         && meta.len() == size
     {
@@ -239,7 +265,7 @@ fn download(
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut response = call(url, headers).context("downloading")?;
+    let mut response = fetch()?;
     let partial = unique(dest, "part");
     let written = write_body(
         &mut response.body_mut().with_config().limit(MAX_FILE).reader(),
@@ -255,8 +281,7 @@ fn download(
             Ok(())
         }
         _ => Err(e),
-    })
-    .with_context(|| format!("downloading {}", redact(url)));
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
@@ -746,9 +771,11 @@ mod tests {
         let keys = AssetKeys {
             sketchfab: Some("secret-token".into()),
             polypizza: None,
+            meshy: Some("secret-meshy-key".into()),
         };
         let shown = format!("{keys:?}");
         assert!(!shown.contains("secret-token"), "{shown}");
+        assert!(!shown.contains("secret-meshy-key"), "{shown}");
         assert!(
             shown.contains("<redacted>") && shown.contains("none"),
             "{shown}"

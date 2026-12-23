@@ -80,6 +80,7 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
 | `--sketchfab-token <token>` | `BMCP_SKETCHFAB_TOKEN` | [Sketchfab API token](https://sketchfab.com/settings/password), to import Sketchfab models (search works without it) |
 | `--polypizza-key <key>` | `BMCP_POLYPIZZA_KEY` | [Poly Pizza API key](https://poly.pizza/settings/api), to search and import Poly Pizza models |
+| `--meshy-api-key <key>` | `BMCP_MESHY_API_KEY` | [Meshy API key](https://www.meshy.ai/api), to enable the optional `meshy` tool (off by default). Generates a GLB from text or an image using your Meshy credits, then imports it into local Blender. |
 
 ### Remote Blender
 
