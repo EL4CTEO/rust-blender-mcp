@@ -21,7 +21,7 @@
 
 - `file action=export` counts only the objects the format writes and names the ones left out, with the reason (#80, #82).
 - `verify_reimport` no longer reports a mismatch for text, curves, surfaces and metaballs (#79, #81).
-- `mesh op=set_geometry` keeps the UVs when invalid faces are removed, gives the new faces the requested `material` when the mesh already had another one, and refuses a mesh with shape keys, which kept showing the old shape.
+- `mesh_edit op=set_geometry` keeps the UVs when invalid faces are removed, gives the new faces the requested `material` when the mesh already had another one, and refuses a mesh with shape keys, which kept showing the old shape.
 
 Thanks to rmfraess for #84 to #88 and to CamranShahvali for #79 to #82.
 
