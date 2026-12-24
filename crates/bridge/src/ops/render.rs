@@ -6,6 +6,7 @@
 
 use super::look::eevee_id;
 use super::render_passes::{self as passes, Extras};
+use super::render_pose as pose;
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::transport::Job;
@@ -71,7 +72,7 @@ impl Sink for PrintSink {
 
 pub fn run(py: Python<'_>, job: &Job, a: &RenderArgs) -> OpResult {
     match a.action {
-        RenderAction::Run => run_with(py, a, &ConnSink(job)),
+        RenderAction::Run => run_with(py, a, &ConnSink(job), pose::Caller::Reply),
         RenderAction::Settings => super::render_cfg::settings(py, a),
         RenderAction::Configure => super::render_cfg::configure(py, a),
         RenderAction::Start => plan(py, a),
@@ -92,7 +93,7 @@ pub fn worker(py: Python<'_>, args_json: &str, preview_dir: Option<String>) -> P
         pyo3::exceptions::PyValueError::new_err(format!("bad render arguments: {e}"))
     })?;
     let sink = PrintSink { preview_dir };
-    match run_with(py, &a, &sink) {
+    match run_with(py, &a, &sink, pose::Caller::Worker) {
         Ok(reply) => {
             print_event(&json!({"event": "done", "text": reply.text, "data": reply.data}));
             Ok(())
@@ -120,7 +121,7 @@ impl Drop for Restore<'_> {
     }
 }
 
-fn run_with(py: Python<'_>, a: &RenderArgs, sink: &dyn Sink) -> OpResult {
+fn run_with(py: Python<'_>, a: &RenderArgs, sink: &dyn Sink, caller: pose::Caller) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let frame0 = scene.i("frame_current")?;
@@ -131,7 +132,15 @@ fn run_with(py: Python<'_>, a: &RenderArgs, sink: &dyn Sink) -> OpResult {
         saved: Saved::default(),
         groups: Vec::new(),
     };
-    let result = render(py, sink, a, &scene, &mut temp.saved, &mut temp.groups);
+    let result = render(
+        py,
+        sink,
+        a,
+        caller,
+        &scene,
+        &mut temp.saved,
+        &mut temp.groups,
+    );
     drop(temp);
     if scene.i("frame_current").unwrap_or(frame0) != frame0
         || scene.f("frame_subframe").unwrap_or(subframe0) != subframe0
@@ -153,7 +162,14 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
         groups: Vec::new(),
     };
     let result = (|| {
-        let p = prepare(py, a, &scene, &mut temp.saved, &mut temp.groups)?;
+        let p = prepare(
+            py,
+            a,
+            pose::Caller::Plan,
+            &scene,
+            &mut temp.saved,
+            &mut temp.groups,
+        )?;
         let render = scene.g("render")?;
         let mut cells = Vec::new();
         for c in &p.cells {
@@ -199,6 +215,7 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
                 "light_groups": p.light_groups,
                 "legend": p.legend,
                 "warnings": p.warnings,
+                "keyed_pose": p.keyed_pose,
                 "disk": {"path": target, "free_bytes": free},
             })),
             blobs: Vec::new(),
@@ -375,10 +392,39 @@ pub(crate) struct Prepared<'py> {
     pub resolution: Option<[u32; 2]>,
     /// What could not be done as asked (a pass this Blender does not have).
     pub warnings: Vec<String>,
+    /// Animated properties compared with their keys (render_pose).
+    pub keyed_pose: Option<Value>,
 }
 
 fn upper(s: &str) -> String {
     s.trim().to_uppercase()
+}
+
+/// Unkeyed changes compared with their keys. A failure here is said and does
+/// not stop the render.
+fn keyed_pose(a: &RenderArgs, scene: &Obj<'_>, caller: pose::Caller) -> pose::Scan {
+    let ask = pose::Ask {
+        // A range wins over frame, as render() sets it.
+        frames: match (a.frame, a.frames) {
+            (_, Some(range)) => pose::Frames::Range(range),
+            (Some(f), None) => pose::Frames::Still(f),
+            (None, None) => pose::Frames::Current,
+        },
+        skip_existing: a.skip_existing,
+        job: caller == pose::Caller::Plan,
+    };
+    // Viewpoints detach their camera's keys: those are not compared.
+    let detached: Vec<String> = passes::viewpoints(scene, &a.viewpoints)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, vp)| vp["camera"].as_str().map(String::from))
+        .collect();
+    pose::scan(scene, ask, &detached).unwrap_or_else(|e| pose::Scan {
+        data: None,
+        warnings: vec![format!(
+            "could not check for unkeyed changes that the keys replace ({e}); the render is not affected"
+        )],
+    })
 }
 
 /// Validates every argument against the scene and applies the temporary
@@ -386,6 +432,7 @@ fn upper(s: &str) -> String {
 fn prepare<'py>(
     py: Python<'py>,
     a: &RenderArgs,
+    caller: pose::Caller,
     scene: &Obj<'py>,
     saved: &mut Saved<'py>,
     groups: &mut Vec<(Obj<'py>, Obj<'py>)>,
@@ -394,6 +441,14 @@ fn prepare<'py>(
     if let Some(frames) = a.frames {
         names::check_frames(frames).map_err(invalid)?;
     }
+    // Before any temporary setting: unkeyed changes the keys will replace in
+    // the frames this renders.
+    let keyed = if caller == pose::Caller::Worker {
+        // Compared when the job was planned.
+        pose::Scan::default()
+    } else {
+        keyed_pose(a, scene, caller)
+    };
     if let Some(engine) = &a.engine {
         let id = match upper(engine).as_str() {
             "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => eevee_id(&render).to_string(),
@@ -568,7 +623,7 @@ fn prepare<'py>(
             "no view layer is enabled for rendering (scene view_layer_action=list shows them)",
         ));
     }
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = keyed.warnings;
     let mut available: Vec<&'static PassSpec> = Vec::new();
     for spec in pass_list {
         let (prop, _) = spec.for_engine(&engine).expect("resolved for the engine");
@@ -757,6 +812,7 @@ fn prepare<'py>(
         movie,
         resolution: a.resolution,
         warnings,
+        keyed_pose: keyed.data,
     })
 }
 
@@ -809,13 +865,14 @@ fn render<'py>(
     py: Python<'py>,
     sink: &dyn Sink,
     a: &RenderArgs,
+    caller: pose::Caller,
     scene: &Obj<'py>,
     saved: &mut Saved<'py>,
     groups: &mut Vec<(Obj<'py>, Obj<'py>)>,
 ) -> OpResult {
     let bpy = bpy(py)?;
     let render = scene.g("render")?;
-    let p = prepare(py, a, scene, saved, groups)?;
+    let p = prepare(py, a, caller, scene, saved, groups)?;
     if let Some(f) = a.frame {
         scene.call_method1("frame_set", (f,))?;
     }
@@ -1003,6 +1060,9 @@ fn render<'py>(
         }
     }
     data["cells"] = json!(cell_results);
+    if let Some(keyed) = &p.keyed_pose {
+        data["keyed_pose"] = keyed.clone();
+    }
     if !p.passes.is_empty() {
         data["passes"] = json!(p.passes.iter().map(|s| s.name).collect::<Vec<_>>());
         data["pass_format"] = json!(if p.extras.pass_png {
