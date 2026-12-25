@@ -6,6 +6,7 @@
 mod ctx;
 mod error;
 mod guard;
+mod log;
 mod lookup;
 mod ops;
 mod prof;
@@ -88,6 +89,7 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
 
     let pipe = started.shared.pipe.clone();
     sys.setattr(ACTIVE_MARK, &pipe)?;
+    runtime::reset_ui_epoch();
     *lock(&RUNTIME) = Some(Runtime {
         shared: started.shared,
         rx: started.rx,
@@ -175,6 +177,35 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
+/// Recent MCP invocations, newest first.
+#[pyfunction]
+#[pyo3(signature = (limit=None))]
+fn recent_logs(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<pyo3::types::PyList>> {
+    use pyo3::types::{PyDict, PyList};
+    let list = PyList::empty(py);
+    for entry in log::recent(limit) {
+        let item = PyDict::new(py);
+        item.set_item("seq", entry.seq)?;
+        item.set_item("timestamp_ms", entry.started_unix_ms)?;
+        item.set_item("tool", entry.tool)?;
+        item.set_item("detail", entry.detail)?;
+        item.set_item("duration_ms", entry.duration_ms)?;
+        item.set_item("status", entry.status)?;
+        item.set_item("error", entry.error)?;
+        list.append(item)?;
+    }
+    Ok(list.unbind())
+}
+
+/// Clears the recent invocation log buffer.
+#[pyfunction]
+fn clear_logs() {
+    log::clear();
+    if let Some(rt) = lock(&RUNTIME).as_ref() {
+        rt.shared.bump_ui();
+    }
+}
+
 #[pymodule]
 fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(start, m)?)?;
@@ -183,6 +214,8 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
+    m.add_function(wrap_pyfunction!(recent_logs, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_logs, m)?)?;
     m.add_function(wrap_pyfunction!(render_job, m)?)?;
     m.add_function(wrap_pyfunction!(saved_keys, m)?)?;
     m.add_function(wrap_pyfunction!(save_key, m)?)?;

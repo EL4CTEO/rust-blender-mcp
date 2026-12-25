@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Runtime {
     pub shared: Arc<Shared>,
@@ -21,6 +21,57 @@ pub struct Runtime {
 pub static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 static MAIN_THREAD: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_UI_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_ui_epoch() {
+    LAST_UI_EPOCH.store(0, Ordering::SeqCst);
+}
+
+/// Tags every 3D Viewport sidebar region for redraw so status and logs stay live.
+pub fn redraw_ui(py: Python<'_>) {
+    let Ok(bpy) = py.import("bpy") else {
+        return;
+    };
+    let Ok(wms) = bpy
+        .getattr("data")
+        .and_then(|d| d.getattr("window_managers"))
+        .and_then(|w| w.try_iter())
+    else {
+        return;
+    };
+    for wm in wms.flatten() {
+        let Ok(windows) = wm.getattr("windows").and_then(|w| w.try_iter()) else {
+            continue;
+        };
+        for win in windows.flatten() {
+            let Ok(areas) = win
+                .getattr("screen")
+                .and_then(|s| s.getattr("areas"))
+                .and_then(|a| a.try_iter())
+            else {
+                continue;
+            };
+            for area in areas.flatten() {
+                if area
+                    .getattr("type")
+                    .and_then(|t| t.extract::<String>())
+                    .is_ok_and(|t| t == "VIEW_3D")
+                    && let Ok(regions) = area.getattr("regions").and_then(|r| r.try_iter())
+                {
+                    for region in regions.flatten() {
+                        if region
+                            .getattr("type")
+                            .and_then(|t| t.extract::<String>())
+                            .is_ok_and(|t| t == "UI")
+                        {
+                            let _ = region.call_method0("tag_redraw");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -149,6 +200,11 @@ pub fn cancelled() -> bool {
 }
 
 pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
+    let started_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    let started = Instant::now();
     let key = JobKey {
         conn: job.conn.id,
         id: job.id,
@@ -213,6 +269,8 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
     if result.is_ok() && matches!(job.op, Op::Shutdown) {
         shared.shutdown.store(true, Ordering::SeqCst);
     }
+    crate::log::record(started_unix_ms, &job.op, started.elapsed(), &result);
+    shared.bump_ui();
     let conn = job.conn.clone();
     let id = job.id;
     // Large replies can block on the pipe: do not hold the GIL meanwhile.
@@ -243,6 +301,10 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
             break;
         }
         next = py.detach(|| rx.recv_timeout(LINGER)).ok();
+    }
+    let epoch = shared.ui_epoch.load(Ordering::SeqCst);
+    if LAST_UI_EPOCH.swap(epoch, Ordering::SeqCst) != epoch {
+        redraw_ui(py);
     }
     let mut last = lock(&LAST_ACTIVITY);
     if ran {

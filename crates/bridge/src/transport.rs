@@ -147,10 +147,16 @@ pub struct Shared {
     jobs: Mutex<Jobs>,
     /// True once the running job was asked to stop; native loops poll it.
     pub cancel: AtomicBool,
+    /// Incremented whenever sidebar UI state (connections or logs) changes.
+    pub ui_epoch: AtomicU64,
     next_conn: AtomicU64,
 }
 
 impl Shared {
+    pub fn bump_ui(&self) {
+        self.ui_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn enqueue(&self, job: Job) -> bool {
         let key = JobKey {
             conn: job.conn.id,
@@ -323,6 +329,7 @@ pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
         last_disconnect: Mutex::new(None),
         jobs: Mutex::new(Jobs::default()),
         cancel: AtomicBool::new(false),
+        ui_epoch: AtomicU64::new(0),
         next_conn: AtomicU64::new(1),
     });
     let sh = shared.clone();
@@ -428,6 +435,7 @@ fn serve(
     });
     sh.connections.fetch_add(1, Ordering::SeqCst);
     sh.ever_connected.store(true, Ordering::SeqCst);
+    sh.bump_ui();
 
     loop {
         match read_frame::<_, ClientMsg>(&mut rx) {
@@ -450,6 +458,7 @@ fn serve(
     }
     conn.alive.store(false, Ordering::Relaxed);
     sh.connections.fetch_sub(1, Ordering::SeqCst);
+    sh.bump_ui();
     *sh.last_disconnect.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     Ok(())
 }
