@@ -6,7 +6,6 @@
 mod ctx;
 mod error;
 mod guard;
-mod log;
 mod lookup;
 mod ops;
 mod prof;
@@ -89,7 +88,7 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
 
     let pipe = started.shared.pipe.clone();
     sys.setattr(ACTIVE_MARK, &pipe)?;
-    runtime::reset_ui_epoch();
+    runtime::reset_ui_state();
     *lock(&RUNTIME) = Some(Runtime {
         shared: started.shared,
         rx: started.rx,
@@ -114,6 +113,7 @@ fn stop(py: Python<'_>) -> PyResult<()> {
         return Ok(());
     };
     rt.shared.shutdown.store(true, Ordering::SeqCst);
+    runtime::reset_ui_state();
     let _ = py.import("sys")?.delattr(ACTIVE_MARK);
     transport::poke(&rt.shared);
     let _ = std::fs::remove_file(&rt.info_path);
@@ -123,6 +123,9 @@ fn stop(py: Python<'_>) -> PyResult<()> {
         if timers.call_method1("is_registered", (f,))?.is_truthy()? {
             timers.call_method1("unregister", (f,))?;
         }
+    }
+    if !rt.shared.headless {
+        ctx::redraw_ui_sidebar(py);
     }
     Ok(())
 }
@@ -177,33 +180,17 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
-/// Recent MCP invocations, newest first.
+/// Recent MCP calls, newest first: (tool_name, status, duration_ms, error_preview).
 #[pyfunction]
-#[pyo3(signature = (limit=None))]
-fn recent_logs(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<pyo3::types::PyList>> {
-    use pyo3::types::{PyDict, PyList};
-    let list = PyList::empty(py);
-    for entry in log::recent(limit) {
-        let item = PyDict::new(py);
-        item.set_item("seq", entry.seq)?;
-        item.set_item("timestamp_ms", entry.started_unix_ms)?;
-        item.set_item("tool", entry.tool)?;
-        item.set_item("detail", entry.detail)?;
-        item.set_item("duration_ms", entry.duration_ms)?;
-        item.set_item("status", entry.status)?;
-        item.set_item("error", entry.error)?;
-        list.append(item)?;
-    }
-    Ok(list.unbind())
+fn history() -> Vec<(&'static str, &'static str, u64, String)> {
+    runtime::history()
 }
 
-/// Clears the recent invocation log buffer.
+/// Clears the recent MCP call history and refreshes the MCP sidebar.
 #[pyfunction]
-fn clear_logs() {
-    log::clear();
-    if let Some(rt) = lock(&RUNTIME).as_ref() {
-        rt.shared.bump_ui();
-    }
+fn clear_history(py: Python<'_>) {
+    runtime::clear_history();
+    ctx::redraw_ui_sidebar(py);
 }
 
 #[pymodule]
@@ -214,8 +201,8 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
-    m.add_function(wrap_pyfunction!(recent_logs, m)?)?;
-    m.add_function(wrap_pyfunction!(clear_logs, m)?)?;
+    m.add_function(wrap_pyfunction!(history, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_history, m)?)?;
     m.add_function(wrap_pyfunction!(render_job, m)?)?;
     m.add_function(wrap_pyfunction!(saved_keys, m)?)?;
     m.add_function(wrap_pyfunction!(save_key, m)?)?;
