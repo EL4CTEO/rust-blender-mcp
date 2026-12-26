@@ -2,6 +2,7 @@
 //! or from a blocking loop (headless).
 
 use crate::ops;
+use crate::px::{Px, bpy};
 use crate::transport::{Job, JobKey, Shared};
 use bmcp_proto::{BridgeMsg, FailKind, Failure, Op};
 use crossbeam_channel::Receiver;
@@ -29,48 +30,22 @@ pub fn reset_ui_epoch() {
 
 /// Tags every 3D Viewport sidebar region for redraw so status and logs stay live.
 pub fn redraw_ui(py: Python<'_>) {
-    let Ok(bpy) = py.import("bpy") else {
-        return;
-    };
-    let Ok(wms) = bpy
-        .getattr("data")
-        .and_then(|d| d.getattr("window_managers"))
-        .and_then(|w| w.try_iter())
-    else {
-        return;
-    };
-    for wm in wms.flatten() {
-        let Ok(windows) = wm.getattr("windows").and_then(|w| w.try_iter()) else {
-            continue;
-        };
-        for win in windows.flatten() {
-            let Ok(areas) = win
-                .getattr("screen")
-                .and_then(|s| s.getattr("areas"))
-                .and_then(|a| a.try_iter())
-            else {
-                continue;
-            };
-            for area in areas.flatten() {
-                if area
-                    .getattr("type")
-                    .and_then(|t| t.extract::<String>())
-                    .is_ok_and(|t| t == "VIEW_3D")
-                    && let Ok(regions) = area.getattr("regions").and_then(|r| r.try_iter())
-                {
-                    for region in regions.flatten() {
-                        if region
-                            .getattr("type")
-                            .and_then(|t| t.extract::<String>())
-                            .is_ok_and(|t| t == "UI")
-                        {
-                            let _ = region.call_method0("tag_redraw");
+    let _ = (|| -> PyResult<()> {
+        for wm in bpy(py)?.path("data.window_managers")?.each()? {
+            for win in wm.g("windows")?.each()? {
+                for area in win.path("screen.areas")?.each()? {
+                    if area.string("type")? == "VIEW_3D" {
+                        for region in area.g("regions")?.each()? {
+                            if region.string("type")? == "UI" {
+                                let _ = region.call_method0("tag_redraw");
+                            }
                         }
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })();
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

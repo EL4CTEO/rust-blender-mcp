@@ -2,9 +2,7 @@
 
 use bmcp_proto::{FailKind, Failure, MeasureAction, ObjectAction, Op, Reply};
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const MAX_LOGS: usize = 50;
@@ -22,8 +20,73 @@ pub struct InvocationLog {
     pub error: Option<String>,
 }
 
-static LOGS: Mutex<VecDeque<InvocationLog>> = Mutex::new(VecDeque::new());
-static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+struct LogBuffer {
+    entries: VecDeque<InvocationLog>,
+    next_seq: u64,
+    cap: usize,
+}
+
+impl LogBuffer {
+    const fn new(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            next_seq: 1,
+            cap,
+        }
+    }
+
+    fn record(
+        &mut self,
+        started_unix_ms: u64,
+        op: &Op,
+        elapsed: Duration,
+        result: &Result<Reply, Failure>,
+    ) {
+        let (status, error) = match result {
+            Ok(_) => ("ok", None),
+            Err(f) => {
+                let status = match f.kind {
+                    FailKind::Cancelled => "cancelled",
+                    FailKind::Denied => "denied",
+                    FailKind::Python | FailKind::Invalid | FailKind::Internal => "error",
+                };
+                (status, Some(error_summary(&f.message)))
+            }
+        };
+        let entry = InvocationLog {
+            seq: self.next_seq,
+            started_unix_ms,
+            tool: op.name().to_string(),
+            detail: summarize_op(op),
+            duration_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+            status,
+            error,
+        };
+        self.next_seq += 1;
+        self.entries.push_back(entry);
+        while self.entries.len() > self.cap {
+            self.entries.pop_front();
+        }
+    }
+
+    fn recent(&self, limit: Option<usize>) -> Vec<InvocationLog> {
+        let cap = limit.unwrap_or(self.cap);
+        self.entries.iter().rev().take(cap).cloned().collect()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static LOGS: Mutex<LogBuffer> = Mutex::new(LogBuffer::new(MAX_LOGS));
+
+/// Extracts the basename across both POSIX and Windows path separators.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(path)
+}
 
 /// Collapses whitespace and clips to at most `max` Unicode scalar values.
 fn clip_chars(s: &str, max: usize) -> String {
@@ -129,11 +192,7 @@ fn summarize_op(op: &Op) -> String {
         Op::File(a) => {
             let mut parts = vec![enum_label(a.action)];
             if let Some(path) = &a.path {
-                let name = Path::new(path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(path.as_str());
-                parts.push(name.to_string());
+                parts.push(file_name(path).to_string());
             }
             join_parts(parts)
         }
@@ -256,37 +315,11 @@ fn error_summary(message: &str) -> String {
 }
 
 pub fn record(started_unix_ms: u64, op: &Op, elapsed: Duration, result: &Result<Reply, Failure>) {
-    let (status, error) = match result {
-        Ok(_) => ("ok", None),
-        Err(f) => {
-            let status = match f.kind {
-                FailKind::Cancelled => "cancelled",
-                FailKind::Denied => "denied",
-                FailKind::Python | FailKind::Invalid | FailKind::Internal => "error",
-            };
-            (status, Some(error_summary(&f.message)))
-        }
-    };
-    let entry = InvocationLog {
-        seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-        started_unix_ms,
-        tool: op.name().to_string(),
-        detail: summarize_op(op),
-        duration_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
-        status,
-        error,
-    };
-    let mut logs = crate::runtime::lock(&LOGS);
-    logs.push_back(entry);
-    while logs.len() > MAX_LOGS {
-        logs.pop_front();
-    }
+    crate::runtime::lock(&LOGS).record(started_unix_ms, op, elapsed, result);
 }
 
 pub fn recent(limit: Option<usize>) -> Vec<InvocationLog> {
-    let cap = limit.unwrap_or(MAX_LOGS);
-    let logs = crate::runtime::lock(&LOGS);
-    logs.iter().rev().take(cap).cloned().collect()
+    crate::runtime::lock(&LOGS).recent(limit)
 }
 
 pub fn clear() {
@@ -328,6 +361,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(summarize_op(&file), "export model.stl");
+
+        let posix_file = Op::File(FileArgs {
+            action: FileAction::Open,
+            path: Some("/tmp/scene.blend".into()),
+            ..Default::default()
+        });
+        assert_eq!(summarize_op(&posix_file), "open scene.blend");
     }
 
     #[test]
@@ -338,5 +378,44 @@ mod tests {
             error_summary("Invalid arguments: missing name\nMore detail"),
             "Invalid arguments: missing name"
         );
+    }
+
+    #[test]
+    fn log_buffer_records_newest_first_evicts_at_cap_and_maps_statuses() {
+        let mut buf = LogBuffer::new(3);
+        let ok = Ok(Reply::text("ok"));
+        let err = Err(Failure::new(FailKind::Invalid, "bad arg"));
+        let cancelled = Err(Failure::new(FailKind::Cancelled, "stopped"));
+        let denied = Err(Failure::new(FailKind::Denied, "read-only"));
+
+        buf.record(100, &Op::Ping, Duration::from_millis(1), &ok);
+        let first = buf.recent(None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].seq, 1);
+        assert_eq!(first[0].status, "ok");
+        assert!(first[0].error.is_none());
+
+        buf.record(200, &Op::Ping, Duration::from_millis(2), &err);
+        buf.record(300, &Op::Ping, Duration::from_millis(3), &cancelled);
+        buf.record(400, &Op::Ping, Duration::from_millis(4), &denied);
+
+        let all = buf.recent(None);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].seq, 4);
+        assert_eq!(all[0].status, "denied");
+        assert_eq!(all[0].error.as_deref(), Some("read-only"));
+        assert_eq!(all[1].seq, 3);
+        assert_eq!(all[1].status, "cancelled");
+        assert_eq!(all[2].seq, 2);
+        assert_eq!(all[2].status, "error");
+        assert_eq!(all[2].error.as_deref(), Some("bad arg"));
+
+        let top2 = buf.recent(Some(2));
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].seq, 4);
+        assert_eq!(top2[1].seq, 3);
+
+        buf.clear();
+        assert!(buf.recent(None).is_empty());
     }
 }
