@@ -6,10 +6,19 @@ control to the Rust module next to it. Everything else lives in bmcp_bridge.
 
 import importlib
 import os
+import sys
 
 import bpy
 
 _bridge = None
+
+_MAX_VISIBLE_HISTORY = 15
+_STATUS_ICONS = {
+    "ok": "CHECKMARK",
+    "cancelled": "CANCEL",
+    "denied": "LOCKED",
+    "error": "ERROR",
+}
 
 
 class BMCP_OT_copy_pid(bpy.types.Operator):
@@ -134,6 +143,51 @@ class BMCP_PT_libraries(_Panel, bpy.types.Panel):
                 buttons.operator("bmcp.remove_key", text="", icon="X").library = library
 
 
+class BMCP_OT_clear_history(bpy.types.Operator):
+    bl_idname = "bmcp.clear_history"
+    bl_label = "Clear History"
+    bl_description = "Clear the recent MCP call history"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return _bridge is not None
+
+    def execute(self, context):
+        _bridge.clear_history()
+        return {"FINISHED"}
+
+
+class BMCP_PT_history(_Panel, bpy.types.Panel):
+    bl_label = "History"
+    bl_parent_id = "BMCP_PT_status"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return _bridge is not None
+
+    def draw(self, context):
+        layout = self.layout
+        entries = _bridge.history()
+        if not entries:
+            layout.label(text="No calls yet.")
+            return
+        col = layout.column(align=True)
+        for op, status, ms, err in entries[:_MAX_VISIBLE_HISTORY]:
+            row = col.row(align=True)
+            row.alert = status != "ok"
+            row.label(text=op, icon=_STATUS_ICONS.get(status, "INFO"))
+            timing = row.row()
+            timing.alignment = "RIGHT"
+            timing.label(text=f"{ms} ms")
+            if err:
+                sub = col.row()
+                sub.alert = True
+                sub.label(text=err)
+        layout.operator("bmcp.clear_history", text="Clear", icon="TRASH")
+
+
 class BMCP_PT_details(_Panel, bpy.types.Panel):
     bl_label = "Details"
     bl_parent_id = "BMCP_PT_status"
@@ -154,8 +208,10 @@ _classes = (
     BMCP_OT_copy_pid,
     BMCP_OT_set_key,
     BMCP_OT_remove_key,
+    BMCP_OT_clear_history,
     BMCP_PT_status,
     BMCP_PT_libraries,
+    BMCP_PT_history,
     BMCP_PT_details,
 )
 
@@ -170,6 +226,16 @@ def register():
     if not bpy.app.background:
         _bridge = importlib.import_module(".bmcp_bridge", __package__)
         _bridge.start()
+        if _bridge.connection_count() is None:
+            for name, mod in list(sys.modules.items()):
+                if (
+                    name.endswith("bmcp_bridge")
+                    and mod is not _bridge
+                    and hasattr(mod, "connection_count")
+                    and mod.connection_count() is not None
+                ):
+                    _bridge = mod
+                    break
 
 
 def unregister():
