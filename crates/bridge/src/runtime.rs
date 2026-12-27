@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Runtime {
     pub shared: Arc<Shared>,
@@ -27,6 +27,7 @@ const HISTORY_LIMIT: usize = 50;
 const ERROR_PREVIEW_CHARS: usize = 80;
 
 struct HistoryEntry {
+    started_unix: u64,
     op: &'static str,
     status: &'static str,
     duration_ms: u64,
@@ -72,6 +73,7 @@ fn preview_error(msg: &str) -> String {
 
 fn push_history(
     hist: &mut VecDeque<HistoryEntry>,
+    started_unix: u64,
     op: &'static str,
     result: &Result<bmcp_proto::Reply, Failure>,
     elapsed: Duration,
@@ -91,6 +93,7 @@ fn push_history(
         hist.pop_front();
     }
     hist.push_back(HistoryEntry {
+        started_unix,
         op,
         status,
         duration_ms: elapsed.as_millis() as u64,
@@ -99,19 +102,28 @@ fn push_history(
 }
 
 fn record_history(
+    started_unix: u64,
     op: &'static str,
     result: &Result<bmcp_proto::Reply, Failure>,
     elapsed: Duration,
 ) {
-    push_history(&mut lock(&HISTORY), op, result, elapsed);
+    push_history(&mut lock(&HISTORY), started_unix, op, result, elapsed);
     HISTORY_DIRTY.store(true, Ordering::Relaxed);
 }
 
-pub fn history() -> Vec<(&'static str, &'static str, u64, String)> {
+pub fn history() -> Vec<(u64, &'static str, &'static str, u64, String)> {
     lock(&HISTORY)
         .iter()
         .rev()
-        .map(|e| (e.op, e.status, e.duration_ms, e.error.clone()))
+        .map(|e| {
+            (
+                e.started_unix,
+                e.op,
+                e.status,
+                e.duration_ms,
+                e.error.clone(),
+            )
+        })
         .collect()
 }
 
@@ -247,6 +259,10 @@ pub fn cancelled() -> bool {
 }
 
 pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let started = Instant::now();
     let op_name = job.op.name();
     let is_ping = matches!(job.op, Op::Ping);
@@ -315,7 +331,7 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
         shared.shutdown.store(true, Ordering::SeqCst);
     }
     if !is_ping {
-        record_history(op_name, &result, started.elapsed());
+        record_history(started_unix, op_name, &result, started.elapsed());
     }
     let conn = job.conn.clone();
     let id = job.id;
@@ -415,26 +431,52 @@ mod tests {
         let cancelled = Err(Failure::new(FailKind::Cancelled, "stopped"));
         let denied = Err(Failure::new(FailKind::Denied, "blocked"));
 
-        push_history(&mut hist, "scene", &ok, Duration::from_millis(1));
-        for _ in 0..HISTORY_LIMIT {
-            push_history(&mut hist, "object", &err, Duration::from_millis(2));
+        push_history(&mut hist, 100, "scene", &ok, Duration::from_millis(1));
+        for i in 0..HISTORY_LIMIT {
+            push_history(
+                &mut hist,
+                200 + i as u64,
+                "object",
+                &err,
+                Duration::from_millis(2),
+            );
         }
-        push_history(&mut hist, "exec", &cancelled, Duration::from_millis(3));
-        push_history(&mut hist, "exec", &denied, Duration::from_millis(4));
+        push_history(&mut hist, 300, "exec", &cancelled, Duration::from_millis(3));
+        push_history(&mut hist, 400, "exec", &denied, Duration::from_millis(4));
 
         assert_eq!(hist.len(), HISTORY_LIMIT);
         let newest: Vec<_> = hist.iter().rev().take(3).collect();
         assert_eq!(
-            (newest[0].op, newest[0].status, newest[0].error.as_str()),
-            ("exec", "denied", "blocked")
+            (
+                newest[0].started_unix,
+                newest[0].op,
+                newest[0].status,
+                newest[0].error.as_str()
+            ),
+            (400, "exec", "denied", "blocked")
         );
         assert_eq!(
-            (newest[1].op, newest[1].status, newest[1].error.as_str()),
-            ("exec", "cancelled", "stopped")
+            (
+                newest[1].started_unix,
+                newest[1].op,
+                newest[1].status,
+                newest[1].error.as_str()
+            ),
+            (300, "exec", "cancelled", "stopped")
         );
         assert_eq!(
-            (newest[2].op, newest[2].status, newest[2].error.as_str()),
-            ("object", "error", "bad arg")
+            (
+                newest[2].started_unix,
+                newest[2].op,
+                newest[2].status,
+                newest[2].error.as_str()
+            ),
+            (
+                200 + (HISTORY_LIMIT - 1) as u64,
+                "object",
+                "error",
+                "bad arg"
+            )
         );
     }
 

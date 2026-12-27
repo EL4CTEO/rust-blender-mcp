@@ -4,6 +4,7 @@ Blender can only load add-ons written in Python, so this file exists to hand
 control to the Rust module next to it. Everything else lives in bmcp_bridge.
 """
 
+import datetime
 import importlib
 import os
 import sys
@@ -19,6 +20,13 @@ _STATUS_ICONS = {
     "denied": "LOCKED",
     "error": "ERROR",
 }
+
+
+def _format_time(ts):
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "--:--:--"
 
 
 class BMCP_OT_copy_pid(bpy.types.Operator):
@@ -174,10 +182,10 @@ class BMCP_PT_history(_Panel, bpy.types.Panel):
             layout.label(text="No calls yet.")
             return
         col = layout.column(align=True)
-        for op, status, ms, err in entries[:_MAX_VISIBLE_HISTORY]:
+        for ts, op, status, ms, err in entries[:_MAX_VISIBLE_HISTORY]:
             row = col.row(align=True)
             row.alert = status != "ok"
-            row.label(text=op, icon=_STATUS_ICONS.get(status, "INFO"))
+            row.label(text=f"{_format_time(ts)}  {op}", icon=_STATUS_ICONS.get(status, "INFO"))
             timing = row.row()
             timing.alignment = "RIGHT"
             timing.label(text=f"{ms} ms")

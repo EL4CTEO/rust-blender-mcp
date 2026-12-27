@@ -180,9 +180,9 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
-/// Recent MCP calls, newest first: (tool_name, status, duration_ms, error_preview).
+/// Recent MCP calls, newest first: (started_unix, tool_name, status, duration_ms, error_preview).
 #[pyfunction]
-fn history() -> Vec<(&'static str, &'static str, u64, String)> {
+fn history() -> Vec<(u64, &'static str, &'static str, u64, String)> {
     runtime::history()
 }
 
