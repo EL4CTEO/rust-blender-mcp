@@ -4,10 +4,10 @@ Blender can only load add-ons written in Python, so this file exists to hand
 control to the Rust module next to it. Everything else lives in bmcp_bridge.
 """
 
-import datetime
 import importlib
 import os
 import sys
+import time
 
 import bpy
 
@@ -23,10 +23,7 @@ _STATUS_ICONS = {
 
 
 def _format_time(ts):
-    try:
-        return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
-    except (OSError, OverflowError, ValueError):
-        return "--:--:--"
+    return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
 class BMCP_OT_copy_pid(bpy.types.Operator):

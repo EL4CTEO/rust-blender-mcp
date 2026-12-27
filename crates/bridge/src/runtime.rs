@@ -445,38 +445,24 @@ mod tests {
         push_history(&mut hist, 400, "exec", &denied, Duration::from_millis(4));
 
         assert_eq!(hist.len(), HISTORY_LIMIT);
-        let newest: Vec<_> = hist.iter().rev().take(3).collect();
+        let newest: Vec<_> = hist
+            .iter()
+            .rev()
+            .take(3)
+            .map(|e| (e.started_unix, e.op, e.status, e.error.as_str()))
+            .collect();
         assert_eq!(
-            (
-                newest[0].started_unix,
-                newest[0].op,
-                newest[0].status,
-                newest[0].error.as_str()
-            ),
-            (400, "exec", "denied", "blocked")
-        );
-        assert_eq!(
-            (
-                newest[1].started_unix,
-                newest[1].op,
-                newest[1].status,
-                newest[1].error.as_str()
-            ),
-            (300, "exec", "cancelled", "stopped")
-        );
-        assert_eq!(
-            (
-                newest[2].started_unix,
-                newest[2].op,
-                newest[2].status,
-                newest[2].error.as_str()
-            ),
-            (
-                200 + (HISTORY_LIMIT - 1) as u64,
-                "object",
-                "error",
-                "bad arg"
-            )
+            newest,
+            [
+                (400, "exec", "denied", "blocked"),
+                (300, "exec", "cancelled", "stopped"),
+                (
+                    200 + (HISTORY_LIMIT - 1) as u64,
+                    "object",
+                    "error",
+                    "bad arg"
+                ),
+            ]
         );
     }
 
