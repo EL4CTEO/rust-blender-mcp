@@ -1,7 +1,7 @@
 //! Files: export with engine presets, import, open/save, undo.
 
-use super::stat;
 use super::util::{ensure_collection, select_only, update};
+use super::{backup, stat};
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::lookup::glob;
 use crate::px::{Obj, Px, Saved, bpy, json_to_py};
@@ -1595,25 +1595,29 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
             }
             let copy = a.action == FileAction::SaveCopy;
             if a.atomic {
-                let checked = atomic_save(py, a, path)?;
-                if !copy {
+                let (checked, note) = atomic_save(py, a, path)?;
+                let checked = (|| {
+                    if copy {
+                        return Ok(checked);
+                    }
                     // Adopt the path as the working file. Blender writes
                     // through its own temporary file, so a failure here
                     // still leaves the verified copy in place.
-                    call_op(
-                        py,
-                        "wm.save_as_mainfile",
-                        &kwargs!(py, "filepath" => path, "copy" => false),
-                    )?;
+                    adopt(py, path)?;
                     crate::runtime::set_dirty(false);
-                }
-                let checked = if copy {
-                    checked
-                } else {
-                    inspect_blend(py, path)?
-                };
+                    inspect_blend(py, path)
+                })()
+                // The files are replaced by now: keep what was said about them.
+                .map_err(|e: OpErr| match &note {
+                    Some(note) => {
+                        let mut failure = e.into_failure(py);
+                        failure.message = format!("{}; {note}", failure.message);
+                        OpErr::Fail(failure)
+                    }
+                    None => e,
+                })?;
                 let text = format!(
-                    "{} {path} atomically ({}, {} header, sha256 {}){}.",
+                    "{} {path} atomically ({}, {} header, sha256 {}){}{}.",
                     if copy { "Saved a copy to" } else { "Saved as" },
                     human_size(checked.size),
                     checked.header,
@@ -1622,7 +1626,8 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                         "; the working file is unchanged"
                     } else {
                         ""
-                    }
+                    },
+                    note.map(|n| format!("; {n}")).unwrap_or_default()
                 );
                 return Ok(Reply {
                     text,
@@ -1747,8 +1752,14 @@ fn compressed_magic(py: Python<'_>, kind: &str, head: &[u8], path: &str) -> Resu
 }
 
 /// Writes a copy of the scene to `<path>.tmp.<pid>.blend`, checks it and
-/// renames it over `path`. Whatever fails, an existing `path` is untouched.
-fn atomic_save(py: Python<'_>, a: &FileArgs, path: &str) -> Result<BlendFile, OpErr> {
+/// renames it over `path`, keeping the replaced file and its backups as
+/// Save Versions says (see `backup::replace`, which also gives the note).
+/// Whatever fails, an existing `path` is untouched.
+fn atomic_save(
+    py: Python<'_>,
+    a: &FileArgs,
+    path: &str,
+) -> Result<(BlendFile, Option<String>), OpErr> {
     let tmp = format!("{path}.tmp.{}.blend", std::process::id());
     let result = (|| {
         let kw = kwargs!(py, "filepath" => tmp.as_str(), "copy" => true);
@@ -1759,15 +1770,34 @@ fn atomic_save(py: Python<'_>, a: &FileArgs, path: &str) -> Result<BlendFile, Op
                 e.message(py)
             ))
         })?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| invalid(format!("cannot move {tmp} over {path}: {e}")))?;
-        Ok(checked)
+        let versions = bpy(py)?
+            .path("context.preferences.filepaths.save_version")?
+            .extract()?;
+        let note = backup::replace(&tmp, path, versions).map_err(invalid)?;
+        Ok((checked, note))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     // Blender keeps a backup of a file it overwrites; the temporary file never needs one.
     let _ = std::fs::remove_file(format!("{tmp}1"));
+    result
+}
+
+/// Makes `path`, already written and checked, the working file. Blender
+/// writes it once more, and with Save Versions on that write would push the
+/// new content into `<path>1` as if it were the previous version.
+fn adopt(py: Python<'_>, path: &str) -> Result<(), OpErr> {
+    let prefs = bpy(py)?.path("context.preferences")?;
+    let paths = bpy(py)?.path("context.preferences.filepaths")?;
+    // Built first: nothing may return early while the preference is changed.
+    let kw = kwargs!(py, "filepath" => path, "copy" => false);
+    let mut saved = Saved::default();
+    // Changing a preference must not leave the preferences marked unsaved.
+    saved.remember(&prefs, "is_dirty")?;
+    saved.set(&paths, "save_version", 0)?;
+    let result = call_op(py, "wm.save_as_mainfile", &kw);
+    saved.restore();
     result
 }
 

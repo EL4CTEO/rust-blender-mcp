@@ -6136,6 +6136,10 @@ fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
     let path = dir.join("checkpoint.blend");
     std::fs::write(&path, b"an older checkpoint").unwrap();
     let path_str = path.to_str().unwrap();
+    mcp.ok(
+        "exec",
+        json!({"code": "C.preferences.filepaths.save_version = 1"}),
+    );
     let saved = mcp.ok(
         "file",
         json!({"action": "save_copy", "path": path_str, "atomic": true}),
@@ -6161,9 +6165,13 @@ fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "checkpoint.blend")
+        .filter(|n| n != "checkpoint.blend" && n != "checkpoint.blend1")
         .collect();
     assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    assert_eq!(
+        std::fs::read(dir.join("checkpoint.blend1")).unwrap(),
+        b"an older checkpoint"
+    );
     let info = mcp.ok("file", json!({}));
     assert!(info.text.contains("<never saved>"), "{}", info.text);
 
@@ -6244,6 +6252,138 @@ fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Atomic save_as and save_copy keep the replaced file and its backups as
+/// Save Versions says, and a backup never holds the version being saved.
+#[test]
+#[ignore = "needs Blender installed"]
+fn atomic_saves_keep_the_previous_versions() {
+    use std::path::Path;
+
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let stamp = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_backups_{}_{stamp}", std::process::id()));
+
+    fn versions(mcp: &mut Mcp, n: u32) {
+        let code =
+            format!("C.preferences.filepaths.save_version = {n}\nC.preferences.is_dirty = False");
+        mcp.ok("exec", json!({"code": code}));
+    }
+    fn prefs(mcp: &mut Mcp) -> String {
+        let code = "(C.preferences.filepaths.save_version, C.preferences.is_dirty)";
+        mcp.ok("exec", json!({"code": code, "read_only": true}))
+            .text
+    }
+    /// Saves the scene under a new name, so that every version differs.
+    fn save(mcp: &mut Mcp, take: u32, action: &str, path: &Path) -> Outcome {
+        mcp.ok(
+            "exec",
+            json!({"code": format!("C.scene.name = 'Take_{take}'")}),
+        );
+        mcp.call(
+            "file",
+            json!({"action": action, "path": path.to_str().unwrap(), "atomic": true}),
+        )
+    }
+    /// Every entry of the folder with its bytes (none for a folder).
+    fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                (e.file_name().to_string_lossy().into_owned(), bytes)
+            })
+            .collect()
+    }
+    fn names(dir: &Path) -> Vec<String> {
+        files(dir).into_keys().collect()
+    }
+
+    let dir_of = |action: &str| dir.join(action);
+    for action in ["save_as", "save_copy"] {
+        let dir = dir_of(action);
+        let work = dir.join("work.blend");
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        versions(&mut mcp, 3);
+        let preferences = prefs(&mut mcp);
+
+        // The first save has no previous version, so no backup.
+        let first = save(&mut mcp, 1, action, &work);
+        assert!(!first.error, "{}", first.text);
+        assert_eq!(names(&dir), ["work.blend"], "{}", first.text);
+
+        let mut takes = vec![read("work.blend")];
+        for take in 2..=5 {
+            let out = save(&mut mcp, take, action, &work);
+            assert!(!out.error, "{}", out.text);
+            takes.push(read("work.blend"));
+        }
+        let all = ["work.blend", "work.blend1", "work.blend2", "work.blend3"];
+        assert_eq!(names(&dir), all, "{action}");
+        assert!(takes[4] != takes[3], "{action}");
+        assert!(read("work.blend1") == takes[3], "{action}: .blend1");
+        assert!(read("work.blend2") == takes[2], "{action}: .blend2");
+        assert!(read("work.blend3") == takes[1], "{action}: .blend3");
+        assert_eq!(prefs(&mut mcp), preferences, "{action}");
+
+        // Another program holds a backup, then the file itself: the save
+        // fails and the file and every backup stay as they were.
+        #[cfg(windows)]
+        for held in ["work.blend1", "work.blend"] {
+            use std::os::windows::fs::OpenOptionsExt;
+            let before = files(&dir);
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only: no rename over or away.
+                .open(dir.join(held))
+                .unwrap();
+            let out = save(&mut mcp, 6, action, &work);
+            drop(lock);
+            assert!(out.error, "{action}, {held}: {}", out.text);
+            assert!(out.text.ends_with("; nothing was saved"), "{}", out.text);
+            assert!(files(&dir) == before, "{action}, {held}: {}", out.text);
+        }
+
+        // With backups off, the older ones stay where they are.
+        versions(&mut mcp, 0);
+        let before = files(&dir);
+        let out = save(&mut mcp, 7, action, &work);
+        assert!(!out.error, "{}", out.text);
+        assert_eq!(names(&dir), all, "{action}");
+        for name in &all[1..] {
+            assert!(read(name) == before[*name], "{action}: {name}");
+        }
+    }
+
+    // The file is saved but Blender cannot make it the working file (its own
+    // temporary name is taken): the previous version is still the backup.
+    let dir = dir_of("save_as");
+    let work = dir.join("work.blend");
+    versions(&mut mcp, 1);
+    let preferences = prefs(&mut mcp);
+    let previous = std::fs::read(&work).unwrap();
+    std::fs::create_dir(dir.join("work.blend@")).unwrap();
+    let out = save(&mut mcp, 8, "save_as", &work);
+    assert!(out.error, "{}", out.text);
+    assert!(std::fs::read(&work).unwrap() != previous, "{}", out.text);
+    assert!(
+        std::fs::read(dir.join("work.blend1")).unwrap() == previous,
+        "{}",
+        out.text
+    );
+    assert_eq!(prefs(&mut mcp), preferences);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
 /// The instance file a bridge writes, where dirs::data_local_dir puts it.
