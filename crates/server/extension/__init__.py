@@ -12,6 +12,9 @@ import time
 import bpy
 
 _bridge = None
+# The copy whose state the panel shows: `_bridge`, or the one a server injected.
+# Only `_bridge` was started here, so only it is ever stopped.
+_view = None
 
 _MAX_VISIBLE_HISTORY = 15
 _STATUS_ICONS = {
@@ -107,7 +110,7 @@ class BMCP_PT_status(_Panel, bpy.types.Panel):
     bl_label = "Rust Blender MCP"
 
     def draw(self, context):
-        people = _bridge.connection_count() if _bridge else None
+        people = _view.connection_count() if _view else None
         box = self.layout.box()
         title = box.row()
         title.alert = people is None
@@ -159,7 +162,7 @@ class BMCP_OT_clear_history(bpy.types.Operator):
         return _bridge is not None
 
     def execute(self, context):
-        _bridge.clear_history()
+        _view.clear_history()
         return {"FINISHED"}
 
 
@@ -174,7 +177,7 @@ class BMCP_PT_history(_Panel, bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        entries = _bridge.history()
+        entries = _view.history()
         if not entries:
             layout.label(text="No calls yet.")
             return
@@ -222,7 +225,7 @@ _classes = (
 
 
 def register():
-    global _bridge
+    global _bridge, _view
     for cls in _classes:
         bpy.utils.register_class(cls)
     # A background Blender (renders, the extension installer) has no event
@@ -231,20 +234,22 @@ def register():
     if not bpy.app.background:
         _bridge = importlib.import_module(".bmcp_bridge", __package__)
         _bridge.start()
+        _view = _bridge
         if _bridge.connection_count() is None:
             for name, mod in list(sys.modules.items()):
                 if (
                     name.endswith("bmcp_bridge")
                     and mod is not _bridge
-                    and hasattr(mod, "connection_count")
+                    and hasattr(mod, "history")
                     and mod.connection_count() is not None
                 ):
-                    _bridge = mod
+                    _view = mod
                     break
 
 
 def unregister():
-    global _bridge
+    global _bridge, _view
+    _view = None
     if _bridge is not None:
         _bridge.stop()
         _bridge = None

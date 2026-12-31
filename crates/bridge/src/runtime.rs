@@ -44,7 +44,11 @@ pub fn reset_ui_state() {
 }
 
 fn preview_error(msg: &str) -> String {
-    let lines: Vec<&str> = msg
+    // A failed script reports what it printed after the traceback.
+    let report = msg
+        .split_once("\noutput before the error:")
+        .map_or(msg, |(before, _)| before);
+    let lines: Vec<&str> = report
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -500,6 +504,11 @@ mod tests {
     fn error_preview_extracts_traceback_exception_line() {
         let tb = "Traceback (most recent call last):\n  File \"<mcp:1>\", line 1, in <module>\n    raise RuntimeError('boom')\nRuntimeError: boom\nThe scene was rolled back.";
         assert_eq!(preview_error(tb), "RuntimeError: boom");
+        let printed = tb.replace(
+            "boom\nThe scene",
+            "boom\noutput before the error:\nstep 1\nThe scene",
+        );
+        assert_eq!(preview_error(&printed), "RuntimeError: boom");
         assert_eq!(
             preview_error("Invalid arguments: missing name\nMore detail"),
             "Invalid arguments: missing name"
