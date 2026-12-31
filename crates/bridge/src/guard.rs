@@ -168,10 +168,15 @@ const DENY_ATTRS: &[&str] = &[
     "open_mainfile",
     "read_factory_settings",
     "read_homefile",
+    "read_factory_userpref",
+    "read_userpref",
+    "recover_auto_save",
+    "recover_last_session",
     "revert_mainfile",
     "save_as_mainfile",
     "save_homefile",
     "save_mainfile",
+    "save_userpref",
     "expandvars",
     "expanduser",
     "savetxt",
@@ -411,12 +416,17 @@ mod tests {
     fn destructive_wm_operators_are_denied() {
         for name in [
             "open_mainfile",
+            "read_factory_userpref",
+            "read_userpref",
+            "recover_auto_save",
+            "recover_last_session",
             "read_factory_settings",
             "read_homefile",
             "revert_mainfile",
             "save_as_mainfile",
             "save_homefile",
             "save_mainfile",
+            "save_userpref",
         ] {
             assert!(attr_denied(name), "{name} must be denied");
         }

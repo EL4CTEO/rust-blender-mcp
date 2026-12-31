@@ -364,6 +364,8 @@ fn full_workflow() {
         "bpy.ops.wm.save_as_mainfile(filepath='/tmp/other.blend')",
         "bpy.ops.wm.save_homefile()",
         "bpy.ops.wm.save_mainfile()",
+        "bpy.ops.wm.save_userpref()",
+        "bpy.ops.wm.recover_last_session()",
         "getattr(bpy.ops.wm, 'read_factory_settings')()",
     ] {
         let denied = mcp.call("exec", json!({"code": op}));

@@ -26,8 +26,8 @@ anyhow.workspace = true
 schemars = "1"
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-base64 = "0.22"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+base64 = "0.23"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = { version = "0.11", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
