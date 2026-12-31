@@ -15,6 +15,7 @@
 
 ### Faster
 
+- On large meshes the mesh analysis takes about half the time and the UV overlap check about a third less, on several cores. Results are unchanged.
 - The PNG CRC-32 takes about a fifth less time.
 
 ### Fixed
