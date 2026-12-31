@@ -355,6 +355,25 @@ fn full_workflow() {
         denied.text
     );
 
+    // The guarded policy refuses operators that discard or overwrite the scene.
+    for op in [
+        "bpy.ops.wm.read_factory_settings()",
+        "bpy.ops.wm.read_homefile()",
+        "bpy.ops.wm.revert_mainfile()",
+        "bpy.ops.wm.open_mainfile(filepath='/tmp/other.blend')",
+        "bpy.ops.wm.save_as_mainfile(filepath='/tmp/other.blend')",
+        "bpy.ops.wm.save_homefile()",
+        "bpy.ops.wm.save_mainfile()",
+        "getattr(bpy.ops.wm, 'read_factory_settings')()",
+    ] {
+        let denied = mcp.call("exec", json!({"code": op}));
+        assert!(
+            denied.error && denied.text.contains("Blocked by the guarded exec policy"),
+            "{op}: {}",
+            denied.text
+        );
+    }
+
     // Node trees as data, round-tripped.
     mcp.ok(
         "nodes",
