@@ -19,9 +19,10 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -52,9 +53,31 @@ struct HttpCtx {
     allow_non_loopback: bool,
 }
 
+struct EndpointRecord(PathBuf);
+
+impl Drop for EndpointRecord {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Normalizes an unspecified bind address (`0.0.0.0` / `::`) to a connectable
+/// loopback address and returns `(connect_addr, mcp_url)`.
+pub fn local_url(addr: SocketAddr) -> (SocketAddr, String) {
+    let connect_ip = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let connect_addr = SocketAddr::new(connect_ip, addr.port());
+    (connect_addr, format!("http://{connect_addr}/mcp"))
+}
+
 pub struct BoundServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    target_pid: Option<u32>,
+    endpoint_record: Option<EndpointRecord>,
     ctx: Arc<HttpCtx>,
     ct: CancellationToken,
 }
@@ -66,6 +89,48 @@ impl BoundServer {
 
     pub fn cancellation_token(&self) -> CancellationToken {
         self.ct.clone()
+    }
+
+    /// Writes a discovery record under `http_endpoints_dir()` so Blender's
+    /// sidebar panel can show and copy this server's URL. Removed on drop.
+    pub fn publish(self) -> Self {
+        let dir = bmcp_proto::http_endpoints_dir();
+        self.publish_to(&dir)
+    }
+
+    fn publish_to(mut self, dir: &Path) -> Self {
+        let (connect_addr, url) = local_url(self.local_addr);
+        let pid = std::process::id();
+        let record = bmcp_proto::HttpEndpointFile {
+            pid,
+            addr: connect_addr.to_string(),
+            url,
+            started_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            target_pid: self.target_pid,
+        };
+        let path = dir.join(format!("{pid}-{}.json", self.local_addr.port()));
+        let part = path.with_extension("json.part");
+        let written = std::fs::create_dir_all(dir)
+            .and_then(|_| {
+                let bytes = serde_json::to_vec_pretty(&record)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                std::fs::write(&part, bytes)
+            })
+            .and_then(|_| std::fs::rename(&part, &path));
+        match written {
+            Ok(()) => self.endpoint_record = Some(EndpointRecord(path)),
+            Err(err) => {
+                let _ = std::fs::remove_file(&part);
+                eprintln!(
+                    "rust-blender-mcp warning: failed to publish HTTP endpoint record {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        self
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
@@ -127,6 +192,7 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
         server_cfg.with_allowed_origins(LOOPBACK_ORIGINS.iter().copied())
     };
 
+    let target_pid = sessions.cfg.pid;
     let service = StreamableHttpService::new(
         move || Ok(BlenderServer::new(sessions.clone())),
         Arc::new(LocalSessionManager::default()),
@@ -140,6 +206,8 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
     Ok(BoundServer {
         listener,
         local_addr,
+        target_pid,
+        endpoint_record: None,
         ctx,
         ct,
     })
@@ -147,11 +215,11 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
 
 pub async fn serve(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result<()> {
     let auth_enabled = config.auth_token.is_some();
-    let bound = bind(sessions, config).await?;
-    let addr = bound.local_addr();
+    let bound = bind(sessions, config).await?.publish();
+    let (connect_addr, url) = local_url(bound.local_addr());
     let ct = bound.cancellation_token();
     eprintln!(
-        "rust-blender-mcp Streamable HTTP listening on http://{addr}/mcp (health: http://{addr}/health{})",
+        "rust-blender-mcp Streamable HTTP listening on {url} (health: http://{connect_addr}/health{})",
         if auth_enabled {
             ", auth: bearer token"
         } else {
@@ -677,5 +745,43 @@ mod tests {
 
         ct.cancel();
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_writes_normalized_url_and_removes_on_drop() {
+        let dir = std::env::temp_dir().join(format!("bmcp_http_publish_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (connect_v4, url_v4) = local_url("0.0.0.0:8765".parse().unwrap());
+        assert_eq!(connect_v4.to_string(), "127.0.0.1:8765");
+        assert_eq!(url_v4, "http://127.0.0.1:8765/mcp");
+
+        let (connect_v6, url_v6) = local_url("[::]:8765".parse().unwrap());
+        assert_eq!(connect_v6.to_string(), "[::1]:8765");
+        assert_eq!(url_v6, "http://[::1]:8765/mcp");
+
+        let bound = bind(
+            test_sessions(),
+            HttpConfig {
+                listen: "127.0.0.1:0".into(),
+                auth_token: None,
+                allow_non_loopback: false,
+            },
+        )
+        .await
+        .unwrap()
+        .publish_to(&dir);
+        let addr = bound.local_addr();
+        let file_path = dir.join(format!("{}-{}.json", std::process::id(), addr.port()));
+        let saved: bmcp_proto::HttpEndpointFile =
+            serde_json::from_slice(&std::fs::read(&file_path).unwrap()).unwrap();
+        assert_eq!(saved.addr, addr.to_string());
+        assert_eq!(saved.url, format!("http://{addr}/mcp"));
+        assert_eq!(saved.pid, std::process::id());
+        assert_eq!(saved.target_pid, None);
+
+        drop(bound);
+        assert!(!file_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

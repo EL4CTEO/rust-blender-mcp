@@ -37,10 +37,74 @@ struct HistoryEntry {
 static HISTORY: Mutex<VecDeque<HistoryEntry>> = Mutex::new(VecDeque::new());
 static HISTORY_DIRTY: AtomicBool = AtomicBool::new(false);
 static LAST_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static CACHED_HTTP_URL: Mutex<Option<String>> = Mutex::new(None);
+static LAST_HTTP_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+
+const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub fn reset_ui_state() {
     LAST_CONNECTIONS.store(0, Ordering::Relaxed);
     HISTORY_DIRTY.store(false, Ordering::Relaxed);
+    *lock(&CACHED_HTTP_URL) = None;
+    *lock(&LAST_HTTP_CHECK) = None;
+}
+
+pub fn http_url() -> Option<String> {
+    lock(&CACHED_HTTP_URL).clone()
+}
+
+fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(info) = serde_json::from_slice::<bmcp_proto::HttpEndpointFile>(&bytes) else {
+            continue;
+        };
+        if info.target_pid.is_none_or(|p| p == my_pid) {
+            candidates.push((path, info));
+        }
+    }
+    candidates.sort_by_key(|(_, info)| std::cmp::Reverse(info.started_unix));
+    for (path, info) in candidates {
+        let Ok(addr) = info.addr.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        match std::net::TcpStream::connect_timeout(&addr, HTTP_PROBE_TIMEOUT) {
+            Ok(_) => return Some(info.url),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+fn poll_http_url(py: Python<'_>) -> bool {
+    {
+        let mut last = lock(&LAST_HTTP_CHECK);
+        if last.is_some_and(|t| t.elapsed() < HTTP_POLL_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    let next =
+        py.detach(|| discover_http_url(&bmcp_proto::http_endpoints_dir(), std::process::id()));
+    let mut cached = lock(&CACHED_HTTP_URL);
+    if *cached != next {
+        *cached = next;
+        true
+    } else {
+        false
+    }
 }
 
 fn preview_error(msg: &str) -> String {
@@ -404,7 +468,8 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
         LAST_CONNECTIONS.store(connections, Ordering::Relaxed);
     }
     let history_changed = HISTORY_DIRTY.swap(false, Ordering::Relaxed);
-    if connections_changed || history_changed {
+    let http_changed = poll_http_url(py);
+    if connections_changed || history_changed || http_changed {
         crate::ctx::redraw_ui_sidebar(py);
     }
     let mut last = lock(&LAST_ACTIVITY);
@@ -521,5 +586,61 @@ mod tests {
         let clipped = preview_error(&msg);
         assert_eq!(clipped.chars().count(), ERROR_PREVIEW_CHARS);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn discover_http_url_filters_target_pid_and_cleans_stale_entries() {
+        let dir = std::env::temp_dir().join(format!("bmcp_http_discover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let write = |name: &str, info: bmcp_proto::HttpEndpointFile| {
+            std::fs::write(dir.join(name), serde_json::to_vec(&info).unwrap()).unwrap();
+        };
+
+        write(
+            "stale.json",
+            bmcp_proto::HttpEndpointFile {
+                pid: 1,
+                addr: dead_addr.to_string(),
+                url: format!("http://{dead_addr}/mcp"),
+                started_unix: 300,
+                target_pid: None,
+            },
+        );
+        write(
+            "other_pid.json",
+            bmcp_proto::HttpEndpointFile {
+                pid: 2,
+                addr: live_addr.to_string(),
+                url: "http://127.0.0.1:1/mcp".into(),
+                started_unix: 250,
+                target_pid: Some(999999),
+            },
+        );
+        write(
+            "live.json",
+            bmcp_proto::HttpEndpointFile {
+                pid: 3,
+                addr: live_addr.to_string(),
+                url: format!("http://{live_addr}/mcp"),
+                started_unix: 200,
+                target_pid: None,
+            },
+        );
+
+        let found = discover_http_url(&dir, 42);
+        assert_eq!(found, Some(format!("http://{live_addr}/mcp")));
+        #[cfg(unix)]
+        assert!(!dir.join("stale.json").exists());
+        assert!(dir.join("other_pid.json").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

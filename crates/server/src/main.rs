@@ -218,11 +218,14 @@ async fn main() -> anyhow::Result<()> {
                         allow_non_loopback: cli.opts.allow_non_loopback,
                     },
                 )
-                .await?;
+                .await?
+                .publish();
                 let addr = bound.local_addr();
+                let (_, url) = http::local_url(addr);
                 let ct = bound.cancellation_token();
                 eprintln!(
-                    "rust-blender-mcp Streamable HTTP listening on http://{addr}/mcp (health: http://{addr}/health{})",
+                    "rust-blender-mcp Streamable HTTP listening on {url} (health: http://{}/health{})",
+                    http::local_url(addr).0,
                     if auth_enabled {
                         ", auth: bearer token"
                     } else {

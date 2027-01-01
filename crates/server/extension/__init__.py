@@ -40,6 +40,25 @@ class BMCP_OT_copy_pid(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BMCP_OT_copy_url(bpy.types.Operator):
+    bl_idname = "bmcp.copy_url"
+    bl_label = "Copy URL"
+    bl_description = "Copy the local MCP Streamable HTTP URL"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_view and hasattr(_view, "http_url") and _view.http_url())
+
+    def execute(self, context):
+        url = _view.http_url() if _view and hasattr(_view, "http_url") else None
+        if not url:
+            self.report({"WARNING"}, "No local HTTP listener is running")
+            return {"CANCELLED"}
+        context.window_manager.clipboard = url
+        self.report({"INFO"}, "Copied MCP URL")
+        return {"FINISHED"}
+
+
 # Libraries that need a key: id, name, page that gives it.
 _LIBRARIES = (
     ("sketchfab", "Sketchfab", "https://sketchfab.com/settings/password"),
@@ -206,6 +225,11 @@ class BMCP_PT_details(_Panel, bpy.types.Panel):
         row = layout.row()
         row.label(text=f"Process ID  {os.getpid()}")
         row.operator("bmcp.copy_pid", text="", icon="COPYDOWN")
+        url = _view.http_url() if _view and hasattr(_view, "http_url") else None
+        row = layout.row()
+        row.label(text=f"URL  {url or 'Not running'}")
+        if url:
+            row.operator("bmcp.copy_url", text="", icon="COPYDOWN")
         if _bridge:
             layout.label(text=f"Version  {_bridge.__version__}")
         guide = layout.operator("wm.url_open", text="Setup Guide", icon="HELP")
@@ -214,6 +238,7 @@ class BMCP_PT_details(_Panel, bpy.types.Panel):
 
 _classes = (
     BMCP_OT_copy_pid,
+    BMCP_OT_copy_url,
     BMCP_OT_set_key,
     BMCP_OT_remove_key,
     BMCP_OT_clear_history,
