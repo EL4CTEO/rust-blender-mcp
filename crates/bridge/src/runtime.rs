@@ -102,15 +102,22 @@ fn find_server_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(exe_name)
 }
 
-/// Spawns a local Streamable HTTP MCP listener pinned to this Blender PID so
-/// the sidebar always shows a usable localhost URL even before any AI app connects.
-pub fn spawn_http_helper(blender_pid: u32) -> Option<HttpHelper> {
-    if std::env::var("BMCP_HTTP_AUTOSTART").is_ok_and(|v| {
+/// Whether `BMCP_HTTP_AUTOSTART` asks for the local HTTP listener. It is off
+/// unless set, because the listener takes no token by default.
+fn autostart_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
+            "1" | "true" | "on" | "yes"
         )
-    }) {
+    })
+}
+
+/// Spawns a local Streamable HTTP MCP listener pinned to this Blender PID when
+/// `BMCP_HTTP_AUTOSTART` is set, so the sidebar shows a usable localhost URL
+/// even before any AI app connects.
+pub fn spawn_http_helper(blender_pid: u32) -> Option<HttpHelper> {
+    if !autostart_enabled(std::env::var("BMCP_HTTP_AUTOSTART").ok().as_deref()) {
         return None;
     }
     let bin = find_server_binary();
@@ -720,6 +727,17 @@ mod tests {
         let clipped = preview_error(&msg);
         assert_eq!(clipped.chars().count(), ERROR_PREVIEW_CHARS);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn autostart_is_opt_in() {
+        assert!(!autostart_enabled(None));
+        assert!(!autostart_enabled(Some("")));
+        assert!(!autostart_enabled(Some("0")));
+        assert!(!autostart_enabled(Some("off")));
+        assert!(autostart_enabled(Some("1")));
+        assert!(autostart_enabled(Some(" True ")));
+        assert!(autostart_enabled(Some("ON")));
     }
 
     #[test]

@@ -98,7 +98,8 @@ rust-blender-mcp --http 127.0.0.1:8765                  # serve stdio and Stream
 - `GET /` and `GET /health` return server status and running Blender instance count.
 - `POST /mcp`, `GET /mcp` (SSE), and `DELETE /mcp` implement MCP Streamable HTTP sessions via `Mcp-Session-Id`.
 - Non-loopback bind addresses and non-loopback `Host`/`Origin` headers are rejected unless `--allow-non-loopback` is passed.
-- Interactive Blender automatically starts a local HTTP listener pinned to its own PID (defaulting to `http://127.0.0.1:8765/mcp`, or a free loopback port if busy) and displays it with a copy button in **N → MCP → Details**. Set `BMCP_HTTP_AUTOSTART=0` to disable auto-start.
+- Clients that cannot send headers (such as the Gemini app) can use the URL as it is: the listener takes no token unless `--http-token` is given. It binds to loopback only and checks `Host` and `Origin`.
+- Set `BMCP_HTTP_AUTOSTART=1` before starting Blender to have it start a local HTTP listener pinned to its own PID (`http://127.0.0.1:8765/mcp`, or a free loopback port if that one is busy). **N → MCP → Details** then shows the URL with a copy button. It is off by default.
 
 ### Remote Blender
 
