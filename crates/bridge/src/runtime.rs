@@ -12,11 +12,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub struct HttpHelper {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl Drop for HttpHelper {
+    fn drop(&mut self) {
+        // Closing stdin signals graceful shutdown via --exit-on-stdin-eof.
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub struct Runtime {
     pub shared: Arc<Shared>,
     pub rx: Receiver<Job>,
     pub timer: Option<Py<PyAny>>,
     pub info_path: std::path::PathBuf,
+    pub _http_helper: Option<HttpHelper>,
 }
 
 pub static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -39,8 +61,11 @@ static HISTORY_DIRTY: AtomicBool = AtomicBool::new(false);
 static LAST_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static CACHED_HTTP_URL: Mutex<Option<String>> = Mutex::new(None);
 static LAST_HTTP_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+static STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const HTTP_FAST_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HTTP_FAST_POLL_WINDOW: Duration = Duration::from_secs(5);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub fn reset_ui_state() {
@@ -48,6 +73,58 @@ pub fn reset_ui_state() {
     HISTORY_DIRTY.store(false, Ordering::Relaxed);
     *lock(&CACHED_HTTP_URL) = None;
     *lock(&LAST_HTTP_CHECK) = None;
+    *lock(&STARTED_AT) = Some(Instant::now());
+}
+
+fn find_server_binary() -> std::path::PathBuf {
+    if let Some(custom) = std::env::var_os("BMCP_SERVER_BIN").filter(|p| !p.is_empty()) {
+        return std::path::PathBuf::from(custom);
+    }
+    let exe_name = if cfg!(windows) {
+        "rust-blender-mcp.exe"
+    } else {
+        "rust-blender-mcp"
+    };
+    let installed = bmcp_proto::app_dir().join("bin").join(exe_name);
+    if installed.is_file() {
+        return installed;
+    }
+    std::path::PathBuf::from(exe_name)
+}
+
+/// Spawns a local Streamable HTTP MCP listener pinned to this Blender PID so
+/// the sidebar always shows a usable localhost URL even before any AI app connects.
+pub fn spawn_http_helper(blender_pid: u32) -> Option<HttpHelper> {
+    if std::env::var("BMCP_HTTP_AUTOSTART").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    }) {
+        return None;
+    }
+    let bin = find_server_binary();
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "--pid",
+        &blender_pid.to_string(),
+        "http",
+        "--listen",
+        "127.0.0.1:8765",
+        "--fallback-ephemeral",
+        "--exit-on-stdin-eof",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
+    Some(HttpHelper { child, stdin })
 }
 
 pub fn http_url() -> Option<String> {
@@ -72,7 +149,12 @@ fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
             candidates.push((path, info));
         }
     }
-    candidates.sort_by_key(|(_, info)| std::cmp::Reverse(info.started_unix));
+    candidates.sort_by_key(|(_, info)| {
+        (
+            info.target_pid != Some(my_pid),
+            std::cmp::Reverse(info.started_unix),
+        )
+    });
     for (path, info) in candidates {
         let Ok(addr) = info.addr.parse::<std::net::SocketAddr>() else {
             continue;
@@ -89,9 +171,16 @@ fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
 }
 
 fn poll_http_url(py: Python<'_>) -> bool {
+    let fast = lock(&CACHED_HTTP_URL).is_none()
+        && lock(&STARTED_AT).is_some_and(|t| t.elapsed() < HTTP_FAST_POLL_WINDOW);
+    let interval = if fast {
+        HTTP_FAST_POLL_INTERVAL
+    } else {
+        HTTP_POLL_INTERVAL
+    };
     {
         let mut last = lock(&LAST_HTTP_CHECK);
-        if last.is_some_and(|t| t.elapsed() < HTTP_POLL_INTERVAL) {
+        if last.is_some_and(|t| t.elapsed() < interval) {
             return false;
         }
         *last = Some(Instant::now());

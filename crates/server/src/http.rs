@@ -45,6 +45,8 @@ pub struct HttpConfig {
     pub listen: String,
     pub auth_token: Option<String>,
     pub allow_non_loopback: bool,
+    pub fallback_ephemeral: bool,
+    pub exit_on_stdin_eof: bool,
 }
 
 struct HttpCtx {
@@ -175,9 +177,22 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
             "refusing to bind HTTP server to non-loopback address {addr}; use 127.0.0.1:<port> or pass --allow-non-loopback"
         );
     }
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding HTTP server on {addr}"))?;
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AddrInUse
+                && config.fallback_ephemeral
+                && addr.port() != 0 =>
+        {
+            let fallback = SocketAddr::new(addr.ip(), 0);
+            TcpListener::bind(fallback)
+                .await
+                .with_context(|| format!("binding HTTP server on fallback {fallback}"))?
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("binding HTTP server on {addr}"));
+        }
+    };
     let local_addr = listener.local_addr().context("reading bound address")?;
 
     let ct = CancellationToken::new();
@@ -215,6 +230,7 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
 
 pub async fn serve(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result<()> {
     let auth_enabled = config.auth_token.is_some();
+    let exit_on_stdin_eof = config.exit_on_stdin_eof;
     let bound = bind(sessions, config).await?.publish();
     let (connect_addr, url) = local_url(bound.local_addr());
     let ct = bound.cancellation_token();
@@ -226,11 +242,29 @@ pub async fn serve(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Resul
             ""
         }
     );
+    let signal_ct = ct.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            ct.cancel();
+            signal_ct.cancel();
         }
     });
+    if exit_on_stdin_eof {
+        let eof_ct = ct.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        eof_ct.cancel();
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
     bound.run().await
 }
 
@@ -504,6 +538,8 @@ mod tests {
                 listen: "0.0.0.0:0".into(),
                 auth_token: None,
                 allow_non_loopback: false,
+                fallback_ephemeral: false,
+                exit_on_stdin_eof: false,
             },
         )
         .await;
@@ -518,6 +554,8 @@ mod tests {
                 listen: "127.0.0.1:0".into(),
                 auth_token: None,
                 allow_non_loopback: false,
+                fallback_ephemeral: false,
+                exit_on_stdin_eof: false,
             },
         )
         .await
@@ -617,6 +655,8 @@ mod tests {
                 listen: "127.0.0.1:0".into(),
                 auth_token: Some("secret-token".into()),
                 allow_non_loopback: false,
+                fallback_ephemeral: false,
+                exit_on_stdin_eof: false,
             },
         )
         .await
@@ -711,6 +751,8 @@ mod tests {
                 listen: "127.0.0.1:0".into(),
                 auth_token: None,
                 allow_non_loopback: false,
+                fallback_ephemeral: false,
+                exit_on_stdin_eof: false,
             },
         )
         .await
@@ -766,6 +808,8 @@ mod tests {
                 listen: "127.0.0.1:0".into(),
                 auth_token: None,
                 allow_non_loopback: false,
+                fallback_ephemeral: false,
+                exit_on_stdin_eof: false,
             },
         )
         .await
@@ -783,5 +827,26 @@ mod tests {
         drop(bound);
         assert!(!file_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_ephemeral_binds_free_port_when_busy() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_addr = occupied.local_addr().unwrap();
+
+        let bound = bind(
+            test_sessions(),
+            HttpConfig {
+                listen: busy_addr.to_string(),
+                auth_token: None,
+                allow_non_loopback: false,
+                fallback_ephemeral: true,
+                exit_on_stdin_eof: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(bound.local_addr().port(), busy_addr.port());
+        assert!(bound.local_addr().ip().is_loopback());
     }
 }

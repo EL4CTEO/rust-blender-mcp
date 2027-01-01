@@ -89,11 +89,17 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
     let pipe = started.shared.pipe.clone();
     sys.setattr(ACTIVE_MARK, &pipe)?;
     runtime::reset_ui_state();
+    let http_helper = if !headless {
+        runtime::spawn_http_helper(std::process::id())
+    } else {
+        None
+    };
     *lock(&RUNTIME) = Some(Runtime {
         shared: started.shared,
         rx: started.rx,
         timer,
         info_path,
+        _http_helper: http_helper,
     });
     Ok(pipe)
 }

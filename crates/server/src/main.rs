@@ -130,6 +130,12 @@ enum Command {
         /// Address to listen on (default: 127.0.0.1:8765, or --http / BMCP_HTTP_LISTEN).
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
+        /// If the requested port is already in use, bind to an ephemeral free port instead.
+        #[arg(long)]
+        fallback_ephemeral: bool,
+        /// Shut down gracefully when stdin reaches EOF (used when spawned by Blender).
+        #[arg(long)]
+        exit_on_stdin_eof: bool,
     },
     /// List running Blender instances.
     Instances,
@@ -216,6 +222,8 @@ async fn main() -> anyhow::Result<()> {
                         listen,
                         auth_token,
                         allow_non_loopback: cli.opts.allow_non_loopback,
+                        fallback_ephemeral: false,
+                        exit_on_stdin_eof: false,
                     },
                 )
                 .await?
@@ -246,7 +254,11 @@ async fn main() -> anyhow::Result<()> {
                 let _ = task.await;
             }
         }
-        Command::Http { listen } => {
+        Command::Http {
+            listen,
+            fallback_ephemeral,
+            exit_on_stdin_eof,
+        } => {
             let addr = nonblank(&listen)
                 .or_else(|| nonblank(&cli.opts.http))
                 .unwrap_or_else(|| "127.0.0.1:8765".into());
@@ -256,6 +268,8 @@ async fn main() -> anyhow::Result<()> {
                     listen: addr,
                     auth_token: nonblank(&cli.opts.http_token),
                     allow_non_loopback: cli.opts.allow_non_loopback,
+                    fallback_ephemeral,
+                    exit_on_stdin_eof,
                 },
             )
             .await?;
