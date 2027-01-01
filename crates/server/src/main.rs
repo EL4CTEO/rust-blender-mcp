@@ -1,5 +1,6 @@
 mod assets;
 mod client;
+mod http;
 mod images;
 mod jobs;
 mod order;
@@ -83,6 +84,23 @@ struct Opts {
     /// this address (port 0 picks a free port).
     #[arg(long, env = "BMCP_TCP_LISTEN", global = true, value_name = "HOST:PORT")]
     tcp_listen: Option<String>,
+    /// Also expose the MCP server over localhost Streamable HTTP at this address
+    /// while serving stdio (e.g. 127.0.0.1:8765).
+    #[arg(
+        long,
+        env = "BMCP_HTTP_LISTEN",
+        global = true,
+        value_name = "HOST:PORT"
+    )]
+    http: Option<String>,
+    /// Optional bearer token required in Authorization: Bearer <token> or
+    /// X-Auth-Token on HTTP /mcp requests.
+    #[arg(long, env = "BMCP_HTTP_TOKEN", global = true, hide_env_values = true)]
+    http_token: Option<String>,
+    /// Allow binding the HTTP server to a non-loopback address and disable
+    /// loopback-only Host/Origin checks.
+    #[arg(long, global = true, action = clap::ArgAction::SetTrue)]
+    allow_non_loopback: bool,
     /// Sketchfab API token (https://sketchfab.com/settings/password), needed
     /// to import Sketchfab models. Searching works without one.
     #[arg(
@@ -107,6 +125,18 @@ struct Opts {
 enum Command {
     /// Run the MCP server on stdio (the default).
     Serve,
+    /// Run the MCP server over localhost Streamable HTTP (no stdio).
+    Http {
+        /// Address to listen on (default: 127.0.0.1:8765, or --http / BMCP_HTTP_LISTEN).
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// If the requested port is already in use, bind to an ephemeral free port instead.
+        #[arg(long)]
+        fallback_ephemeral: bool,
+        /// Shut down gracefully when stdin reaches EOF (used when spawned by Blender).
+        #[arg(long)]
+        exit_on_stdin_eof: bool,
+    },
     /// List running Blender instances.
     Instances,
     /// Install the Blender extension that hosts the bridge and enable it.
@@ -183,10 +213,53 @@ async fn main() -> anyhow::Result<()> {
     let sessions = Arc::new(Sessions::new(cfg));
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
+            let http_task = if let Some(listen) = nonblank(&cli.opts.http) {
+                let bound = http::bind(
+                    sessions.clone(),
+                    http::HttpConfig {
+                        listen,
+                        auth_token: nonblank(&cli.opts.http_token),
+                        allow_non_loopback: cli.opts.allow_non_loopback,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .publish();
+                eprintln!("{}", bound.banner());
+                let ct = bound.cancellation_token();
+                let task = tokio::spawn(bound.run());
+                Some((ct, task))
+            } else {
+                None
+            };
             let service = tools::BlenderServer::new(sessions)
                 .serve(order::stamped(rmcp::transport::stdio()))
                 .await?;
             service.waiting().await?;
+            if let Some((ct, task)) = http_task {
+                ct.cancel();
+                let _ = task.await;
+            }
+        }
+        Command::Http {
+            listen,
+            fallback_ephemeral,
+            exit_on_stdin_eof,
+        } => {
+            let addr = nonblank(&listen)
+                .or_else(|| nonblank(&cli.opts.http))
+                .unwrap_or_else(|| http::DEFAULT_LISTEN.into());
+            http::serve(
+                sessions,
+                http::HttpConfig {
+                    listen: addr,
+                    auth_token: nonblank(&cli.opts.http_token),
+                    allow_non_loopback: cli.opts.allow_non_loopback,
+                    fallback_ephemeral,
+                    exit_on_stdin_eof,
+                },
+            )
+            .await?;
         }
         Command::Install { zip } => setup::install(blender.as_deref(), zip)?,
         Command::Uninstall => setup::uninstall(blender.as_deref())?,

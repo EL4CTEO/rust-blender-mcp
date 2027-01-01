@@ -89,11 +89,17 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
     let pipe = started.shared.pipe.clone();
     sys.setattr(ACTIVE_MARK, &pipe)?;
     runtime::reset_ui_state();
+    let http_helper = if !headless {
+        runtime::spawn_http_helper(std::process::id())
+    } else {
+        None
+    };
     *lock(&RUNTIME) = Some(Runtime {
         shared: started.shared,
         rx: started.rx,
         timer,
         info_path,
+        http_helper,
     });
     Ok(pipe)
 }
@@ -180,6 +186,12 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
+/// Active localhost Streamable HTTP MCP URL, if discovered.
+#[pyfunction]
+fn http_url() -> Option<String> {
+    runtime::http_url()
+}
+
 /// Recent MCP calls, newest first: (started_unix, tool_name, status, duration_ms, error_preview).
 #[pyfunction]
 fn history() -> Vec<(u64, &'static str, &'static str, u64, String)> {
@@ -201,6 +213,7 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
+    m.add_function(wrap_pyfunction!(http_url, m)?)?;
     m.add_function(wrap_pyfunction!(history, m)?)?;
     m.add_function(wrap_pyfunction!(clear_history, m)?)?;
     m.add_function(wrap_pyfunction!(render_job, m)?)?;

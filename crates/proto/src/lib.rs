@@ -263,8 +263,25 @@ pub fn app_dir() -> PathBuf {
         .join(APP_DIR)
 }
 
+/// Written by the MCP server while its Streamable HTTP listener is running
+/// so Blender's sidebar can show and copy the local listening URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpEndpointFile {
+    pub pid: u32,
+    pub addr: String,
+    pub url: String,
+    pub started_unix: u64,
+    /// When the server was pinned with --pid, only that Blender displays it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pid: Option<u32>,
+}
+
 pub fn instances_dir() -> PathBuf {
     app_dir().join("instances")
+}
+
+pub fn http_endpoints_dir() -> PathBuf {
+    app_dir().join("http")
 }
 
 #[cfg(test)]
