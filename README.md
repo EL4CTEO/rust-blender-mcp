@@ -78,8 +78,26 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--connect <host:port>` | `BMCP_CONNECT` | Talk to a remote bridge over TCP instead of local instances |
 | `--token <token>` | `BMCP_TOKEN` | Token of that remote bridge (the `token` field of its instance file) |
 | `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
+| `--http <host:port>` | `BMCP_HTTP_LISTEN` | Also expose MCP Streamable HTTP on this address while serving stdio |
+| `--http-token <token>` | `BMCP_HTTP_TOKEN` | Bearer token required on HTTP `/mcp` requests (`Authorization: Bearer` or `X-Auth-Token`) |
+| `--allow-non-loopback` | | Allow binding the HTTP server beyond loopback and disable loopback-only `Host`/`Origin` checks |
 | `--sketchfab-token <token>` | `BMCP_SKETCHFAB_TOKEN` | [Sketchfab API token](https://sketchfab.com/settings/password), to import Sketchfab models (search works without it) |
 | `--polypizza-key <key>` | `BMCP_POLYPIZZA_KEY` | [Poly Pizza API key](https://poly.pizza/settings/api), to search and import Poly Pizza models |
+
+### Localhost HTTP (Streamable HTTP)
+
+To expose the MCP server to HTTP-based MCP clients or sandboxed environments (such as the Gemini app) that cannot spawn stdio servers or open local named pipes/sockets, run the built-in Streamable HTTP transport powered by `rmcp`:
+
+```sh
+rust-blender-mcp http                                   # standalone on http://127.0.0.1:8765/mcp
+rust-blender-mcp http --listen 127.0.0.1:9910           # custom loopback port
+rust-blender-mcp http --http-token <secret>             # require Authorization: Bearer <secret> or X-Auth-Token
+rust-blender-mcp --http 127.0.0.1:8765                  # serve stdio and Streamable HTTP together
+```
+
+- `GET /` and `GET /health` return server status and running Blender instance count.
+- `POST /mcp`, `GET /mcp` (SSE), and `DELETE /mcp` implement MCP Streamable HTTP sessions via `Mcp-Session-Id`.
+- Non-loopback bind addresses and non-loopback `Host`/`Origin` headers are rejected unless `--allow-non-loopback` is passed.
 
 ### Remote Blender
 
