@@ -99,7 +99,7 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
         rx: started.rx,
         timer,
         info_path,
-        _http_helper: http_helper,
+        http_helper,
     });
     Ok(pipe)
 }

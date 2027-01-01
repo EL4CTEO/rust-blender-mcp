@@ -40,13 +40,30 @@ const LOOPBACK_ORIGINS: &[&str] = &[
     "https://[::1]:*",
 ];
 
+/// Where the listener binds unless told otherwise.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
+
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
     pub listen: String,
     pub auth_token: Option<String>,
     pub allow_non_loopback: bool,
+    /// Bind a free port instead when `listen` is already taken.
     pub fallback_ephemeral: bool,
+    /// Shut down when stdin closes, so a parent that dies takes the listener with it.
     pub exit_on_stdin_eof: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_LISTEN.into(),
+            auth_token: None,
+            allow_non_loopback: false,
+            fallback_ephemeral: false,
+            exit_on_stdin_eof: false,
+        }
+    }
 }
 
 struct HttpCtx {
@@ -85,6 +102,7 @@ pub struct BoundServer {
 }
 
 impl BoundServer {
+    #[cfg(test)]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -135,13 +153,35 @@ impl BoundServer {
         self
     }
 
+    /// The start-up line printed by `http` and by `--http`.
+    pub fn banner(&self) -> String {
+        let (connect_addr, url) = local_url(self.local_addr);
+        format!(
+            "rust-blender-mcp Streamable HTTP listening on {url} (health: http://{connect_addr}/health{})",
+            if self.ctx.auth_token.is_some() {
+                ", auth: bearer token"
+            } else {
+                ""
+            }
+        )
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
         let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = self.ct.cancelled() => break,
                 accepted = self.listener.accept() => {
-                    let (stream, _) = accepted.context("accepting HTTP connection")?;
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(err) => {
+                            // A client that hung up before it was accepted (common on
+                            // Windows) or a briefly exhausted resource must not end the server.
+                            eprintln!("rust-blender-mcp warning: accepting an HTTP connection failed: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     let io = TokioIo::new(stream);
                     let ctx = self.ctx.clone();
@@ -229,19 +269,10 @@ pub async fn bind(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result
 }
 
 pub async fn serve(sessions: Arc<Sessions>, config: HttpConfig) -> anyhow::Result<()> {
-    let auth_enabled = config.auth_token.is_some();
     let exit_on_stdin_eof = config.exit_on_stdin_eof;
     let bound = bind(sessions, config).await?.publish();
-    let (connect_addr, url) = local_url(bound.local_addr());
     let ct = bound.cancellation_token();
-    eprintln!(
-        "rust-blender-mcp Streamable HTTP listening on {url} (health: http://{connect_addr}/health{})",
-        if auth_enabled {
-            ", auth: bearer token"
-        } else {
-            ""
-        }
-    );
+    eprintln!("{}", bound.banner());
     let signal_ct = ct.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -314,10 +345,7 @@ async fn handle_request(
     let path = req.uri().path().to_string();
     let origin = req.headers().get(ORIGIN).cloned();
 
-    let origin_allowed = origin
-        .as_ref()
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|o| ctx.allow_non_loopback || is_loopback_origin(o));
+    let origin_allowed = origin_allowed(origin.as_ref(), ctx.allow_non_loopback);
 
     if method == Method::OPTIONS && matches!(path.as_str(), "/" | "/mcp" | "/health") {
         if !origin_allowed {
@@ -382,6 +410,12 @@ async fn handle_request(
         apply_cors(&mut resp, origin.as_ref(), true);
     }
     Ok(resp)
+}
+
+/// Whether a request's `Origin` may be served. A header that is present but
+/// not readable text is refused, like any other foreign origin.
+fn origin_allowed(origin: Option<&HeaderValue>, allow_non_loopback: bool) -> bool {
+    origin.is_none_or(|value| allow_non_loopback || value.to_str().is_ok_and(is_loopback_origin))
 }
 
 fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
@@ -530,16 +564,32 @@ mod tests {
         assert!(!is_loopback_origin("null"));
     }
 
+    #[test]
+    fn unreadable_or_foreign_origin_is_refused() {
+        let value = |bytes: &[u8]| HeaderValue::from_bytes(bytes).unwrap();
+        assert!(origin_allowed(None, false));
+        assert!(origin_allowed(
+            Some(&value(b"http://localhost:3000")),
+            false
+        ));
+        assert!(!origin_allowed(
+            Some(&value(b"https://evil.example")),
+            false
+        ));
+        assert!(!origin_allowed(
+            Some(&value(b"http://localhost\xff")),
+            false
+        ));
+        assert!(origin_allowed(Some(&value(b"https://evil.example")), true));
+    }
+
     #[tokio::test]
     async fn refuses_non_loopback_by_default() {
         let res = bind(
             test_sessions(),
             HttpConfig {
                 listen: "0.0.0.0:0".into(),
-                auth_token: None,
-                allow_non_loopback: false,
-                fallback_ephemeral: false,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await;
@@ -552,10 +602,7 @@ mod tests {
             test_sessions(),
             HttpConfig {
                 listen: "127.0.0.1:0".into(),
-                auth_token: None,
-                allow_non_loopback: false,
-                fallback_ephemeral: false,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await
@@ -654,9 +701,7 @@ mod tests {
             HttpConfig {
                 listen: "127.0.0.1:0".into(),
                 auth_token: Some("secret-token".into()),
-                allow_non_loopback: false,
-                fallback_ephemeral: false,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await
@@ -749,10 +794,7 @@ mod tests {
             test_sessions(),
             HttpConfig {
                 listen: "127.0.0.1:0".into(),
-                auth_token: None,
-                allow_non_loopback: false,
-                fallback_ephemeral: false,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await
@@ -806,10 +848,7 @@ mod tests {
             test_sessions(),
             HttpConfig {
                 listen: "127.0.0.1:0".into(),
-                auth_token: None,
-                allow_non_loopback: false,
-                fallback_ephemeral: false,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await
@@ -838,10 +877,8 @@ mod tests {
             test_sessions(),
             HttpConfig {
                 listen: busy_addr.to_string(),
-                auth_token: None,
-                allow_non_loopback: false,
                 fallback_ephemeral: true,
-                exit_on_stdin_eof: false,
+                ..Default::default()
             },
         )
         .await

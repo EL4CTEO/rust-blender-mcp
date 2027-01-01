@@ -38,7 +38,12 @@ pub struct Runtime {
     pub rx: Receiver<Job>,
     pub timer: Option<Py<PyAny>>,
     pub info_path: std::path::PathBuf,
-    pub _http_helper: Option<HttpHelper>,
+    /// The local HTTP listener started with the bridge; dropping it stops it.
+    #[expect(
+        dead_code,
+        reason = "held so its Drop stops the listener with the bridge"
+    )]
+    pub http_helper: Option<HttpHelper>,
 }
 
 pub static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -62,15 +67,20 @@ static LAST_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static CACHED_HTTP_URL: Mutex<Option<String>> = Mutex::new(None);
 static LAST_HTTP_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 static STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static HTTP_PROBING: AtomicBool = AtomicBool::new(false);
+static HTTP_DIRTY: AtomicBool = AtomicBool::new(false);
 
 const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HTTP_FAST_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FAST_POLL_WINDOW: Duration = Duration::from_secs(5);
-const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+/// Windows reports a closed loopback port only after its connect retries, about
+/// two seconds: wait that long so a stale record is recognised and removed.
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn reset_ui_state() {
     LAST_CONNECTIONS.store(0, Ordering::Relaxed);
     HISTORY_DIRTY.store(false, Ordering::Relaxed);
+    HTTP_DIRTY.store(false, Ordering::Relaxed);
     *lock(&CACHED_HTTP_URL) = None;
     *lock(&LAST_HTTP_CHECK) = None;
     *lock(&STARTED_AT) = Some(Instant::now());
@@ -104,7 +114,7 @@ pub fn spawn_http_helper(blender_pid: u32) -> Option<HttpHelper> {
         return None;
     }
     let bin = find_server_binary();
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(&bin);
     cmd.args([
         "--pid",
         &blender_pid.to_string(),
@@ -122,7 +132,16 @@ pub fn spawn_http_helper(blender_pid: u32) -> Option<HttpHelper> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().ok()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!(
+                "rust-blender-mcp bridge: cannot start the local HTTP listener ({}): {err}",
+                bin.display()
+            );
+            return None;
+        }
+    };
     let stdin = child.stdin.take();
     Some(HttpHelper { child, stdin })
 }
@@ -131,7 +150,7 @@ pub fn http_url() -> Option<String> {
     lock(&CACHED_HTTP_URL).clone()
 }
 
-fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
+fn discover_http_url(dir: &std::path::Path, my_pid: u32, timeout: Duration) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
@@ -159,7 +178,7 @@ fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
         let Ok(addr) = info.addr.parse::<std::net::SocketAddr>() else {
             continue;
         };
-        match std::net::TcpStream::connect_timeout(&addr, HTTP_PROBE_TIMEOUT) {
+        match std::net::TcpStream::connect_timeout(&addr, timeout) {
             Ok(_) => return Some(info.url),
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let _ = std::fs::remove_file(&path);
@@ -170,7 +189,20 @@ fn discover_http_url(dir: &std::path::Path, my_pid: u32) -> Option<String> {
     None
 }
 
-fn poll_http_url(py: Python<'_>) -> bool {
+/// Clears the in-flight mark of the probe thread, even if it panics.
+struct ProbeGuard;
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        HTTP_PROBING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Starts a look for this Blender's local HTTP listener when one is due and
+/// says whether the answer changed since the last call. The look runs on a
+/// thread of its own: a closed port can take seconds to answer, and Blender's
+/// main thread must never wait for it.
+fn poll_http_url() -> bool {
     let fast = lock(&CACHED_HTTP_URL).is_none()
         && lock(&STARTED_AT).is_some_and(|t| t.elapsed() < HTTP_FAST_POLL_WINDOW);
     let interval = if fast {
@@ -178,22 +210,35 @@ fn poll_http_url(py: Python<'_>) -> bool {
     } else {
         HTTP_POLL_INTERVAL
     };
-    {
+    let due = {
         let mut last = lock(&LAST_HTTP_CHECK);
-        if last.is_some_and(|t| t.elapsed() < interval) {
-            return false;
+        let due = last.is_none_or(|t| t.elapsed() >= interval);
+        if due {
+            *last = Some(Instant::now());
         }
-        *last = Some(Instant::now());
+        due
+    };
+    if due && !HTTP_PROBING.swap(true, Ordering::SeqCst) {
+        let started = std::thread::Builder::new()
+            .name("bmcp-http-probe".into())
+            .spawn(|| {
+                let _guard = ProbeGuard;
+                let found = discover_http_url(
+                    &bmcp_proto::http_endpoints_dir(),
+                    std::process::id(),
+                    HTTP_PROBE_TIMEOUT,
+                );
+                let mut cached = lock(&CACHED_HTTP_URL);
+                if *cached != found {
+                    *cached = found;
+                    HTTP_DIRTY.store(true, Ordering::SeqCst);
+                }
+            });
+        if started.is_err() {
+            HTTP_PROBING.store(false, Ordering::SeqCst);
+        }
     }
-    let next =
-        py.detach(|| discover_http_url(&bmcp_proto::http_endpoints_dir(), std::process::id()));
-    let mut cached = lock(&CACHED_HTTP_URL);
-    if *cached != next {
-        *cached = next;
-        true
-    } else {
-        false
-    }
+    HTTP_DIRTY.swap(false, Ordering::SeqCst)
 }
 
 fn preview_error(msg: &str) -> String {
@@ -557,7 +602,7 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
         LAST_CONNECTIONS.store(connections, Ordering::Relaxed);
     }
     let history_changed = HISTORY_DIRTY.swap(false, Ordering::Relaxed);
-    let http_changed = poll_http_url(py);
+    let http_changed = poll_http_url();
     if connections_changed || history_changed || http_changed {
         crate::ctx::redraw_ui_sidebar(py);
     }
@@ -724,9 +769,8 @@ mod tests {
             },
         );
 
-        let found = discover_http_url(&dir, 42);
+        let found = discover_http_url(&dir, 42, HTTP_PROBE_TIMEOUT);
         assert_eq!(found, Some(format!("http://{live_addr}/mcp")));
-        #[cfg(unix)]
         assert!(!dir.join("stale.json").exists());
         assert!(dir.join("other_pid.json").exists());
 

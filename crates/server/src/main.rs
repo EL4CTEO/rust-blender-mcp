@@ -214,32 +214,19 @@ async fn main() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
             let http_task = if let Some(listen) = nonblank(&cli.opts.http) {
-                let auth_token = nonblank(&cli.opts.http_token);
-                let auth_enabled = auth_token.is_some();
                 let bound = http::bind(
                     sessions.clone(),
                     http::HttpConfig {
                         listen,
-                        auth_token,
+                        auth_token: nonblank(&cli.opts.http_token),
                         allow_non_loopback: cli.opts.allow_non_loopback,
-                        fallback_ephemeral: false,
-                        exit_on_stdin_eof: false,
+                        ..Default::default()
                     },
                 )
                 .await?
                 .publish();
-                let addr = bound.local_addr();
-                let (_, url) = http::local_url(addr);
+                eprintln!("{}", bound.banner());
                 let ct = bound.cancellation_token();
-                eprintln!(
-                    "rust-blender-mcp Streamable HTTP listening on {url} (health: http://{}/health{})",
-                    http::local_url(addr).0,
-                    if auth_enabled {
-                        ", auth: bearer token"
-                    } else {
-                        ""
-                    }
-                );
                 let task = tokio::spawn(bound.run());
                 Some((ct, task))
             } else {
@@ -261,7 +248,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let addr = nonblank(&listen)
                 .or_else(|| nonblank(&cli.opts.http))
-                .unwrap_or_else(|| "127.0.0.1:8765".into());
+                .unwrap_or_else(|| http::DEFAULT_LISTEN.into());
             http::serve(
                 sessions,
                 http::HttpConfig {
