@@ -83,7 +83,7 @@ impl Op {
             Op::Uv(a) => a.method != UvMethod::Audit,
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
             Op::Modifier(a) => !matches!(a.action, ModifierAction::List),
-            Op::Object(a) => !(a.action == ObjectAction::Delete && a.dry_run),
+            Op::Object(a) => !(a.dry_run && a.action.has_dry_run()),
             Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) => true,
             // Plain staging always changes the scene; only listing viewpoints reads.
             Op::Stage(a) => a.viewpoint_action.is_none() || !is_list(&a.viewpoint_action),
@@ -1133,6 +1133,16 @@ pub enum ObjectAction {
     /// Lighter viewport, same render: options.display (bounds, wire) or
     /// options.decimate (ratio 0-1; export, measure and tris see it too); options.clear=true restores.
     Proxy,
+    /// Skin garments (`objects`) like the body in `surface`: nearest bone
+    /// weights, smoothed, plus an Armature modifier. options: max_influences
+    /// (default 4), smooth_steps (default 10), overwrite (default false).
+    TransferWeights,
+}
+
+impl ObjectAction {
+    pub fn has_dry_run(self) -> bool {
+        matches!(self, Self::Delete | Self::TransferWeights)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1191,6 +1201,7 @@ pub struct ObjectArgs {
     /// For apply, origin, convert and join on objects whose data other
     /// objects also use: edit_shared (default) edits it for all of them,
     /// make_single_user gives each object its own copy first, reject fails.
+    /// For transfer_weights the default is reject.
     #[serde(default)]
     pub shared_policy: Option<String>,
     /// For custom_props: custom properties to set, e.g. {"price": 120}.
@@ -1209,7 +1220,8 @@ pub struct ObjectArgs {
     pub collection_instance: bool,
     /// For drape: the objects to rest on (names or globs). For scatter: mesh
     /// objects to place the copies on; points are spread evenly by area over
-    /// their upward-facing faces (all faces with align_normal=true).
+    /// their upward-facing faces (all faces with align_normal=true). For
+    /// transfer_weights: the one body to copy from.
     #[serde(default)]
     pub surface: Vec<String>,
     /// For drape: rigid_origin (default, the origin goes onto the surface),
@@ -1249,7 +1261,8 @@ pub struct ObjectArgs {
     /// For create of a light: kelvin, 800-20000 (Blender 4.5+).
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// For delete: only list what goes and what refers to it.
+    /// For delete: only list what goes and what refers to it. For
+    /// transfer_weights: check and compute, write nothing.
     #[serde(default)]
     pub dry_run: bool,
     /// For delete: delete the children too.
