@@ -80,7 +80,8 @@ struct Opts {
     #[arg(long, env = "BMCP_TOKEN", global = true, hide_env_values = true)]
     token: Option<String>,
     /// Make the Blender instances this server launches also listen on TCP at
-    /// this address (port 0 picks a free port).
+    /// this loopback address (port 0 picks a free port). Remote use requires
+    /// an SSH tunnel.
     #[arg(long, env = "BMCP_TCP_LISTEN", global = true, value_name = "HOST:PORT")]
     tcp_listen: Option<String>,
     /// Sketchfab API token (https://sketchfab.com/settings/password), needed
