@@ -246,12 +246,22 @@ fn tcp_listener() -> io::Result<Option<TcpListener>> {
         )
     })?;
     let bound = listener.local_addr()?;
-    if !bound.ip().is_loopback() {
-        eprintln!(
-            "rust-blender-mcp bridge: listening on {bound} beyond this machine; the token is the only protection and travels unencrypted, prefer an SSH tunnel to a loopback address"
-        );
-    }
+    validate_tcp_loopback(bound)?;
     Ok(Some(listener))
+}
+
+fn validate_tcp_loopback(bound: SocketAddr) -> io::Result<()> {
+    if bound.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{TCP_LISTEN_ENV}: refusing to listen on non-loopback address {bound}; \
+                 use a loopback address and an SSH tunnel instead"
+            ),
+        ))
+    }
 }
 
 /// Accepts connections forever, one thread each, until shutdown.
@@ -481,6 +491,30 @@ mod tests {
 
     const RUNNING: JobKey = JobKey { conn: 1, id: 1 };
     const QUEUED: JobKey = JobKey { conn: 1, id: 2 };
+
+    #[test]
+    fn tcp_listener_rejects_non_loopback_addresses() {
+        for address in [
+            "0.0.0.0:19876",
+            "192.168.1.20:19876",
+            "[::]:19876",
+            "[2001:db8::1]:19876",
+        ] {
+            let bound = address.parse::<SocketAddr>().unwrap();
+            assert!(
+                validate_tcp_loopback(bound).is_err(),
+                "accepted non-loopback address {bound}"
+            );
+        }
+
+        for address in ["127.0.0.1:19876", "[::1]:19876"] {
+            let bound = address.parse::<SocketAddr>().unwrap();
+            assert!(
+                validate_tcp_loopback(bound).is_ok(),
+                "rejected loopback address {bound}"
+            );
+        }
+    }
 
     /// One job running and one waiting, without a listener or Python.
     fn shared() -> Shared {

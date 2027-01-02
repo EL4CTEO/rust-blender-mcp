@@ -83,7 +83,7 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 
 ### Remote Blender
 
-The bridge only listens on a local socket unless Blender starts with `BMCP_TCP_LISTEN` set, e.g. `BMCP_TCP_LISTEN=127.0.0.1:19876 blender`. It then also accepts TCP connections with the same framing and token handshake, and writes the bound address (`tcp`) next to the `token` in its instance file (`rust-blender-mcp instances` shows it). Keep it on a loopback address and reach it through an SSH tunnel: the token is the only protection and travels unencrypted.
+The bridge only listens on a local socket unless Blender starts with `BMCP_TCP_LISTEN` set, e.g. `BMCP_TCP_LISTEN=127.0.0.1:19876 blender`. It then accepts TCP connections with the same framing and token handshake, and writes the bound address (`tcp`) next to the `token` in its instance file (`rust-blender-mcp instances` shows it). The bridge refuses non-loopback addresses: use a loopback address and reach it through an SSH tunnel. The token is the only protection and travels unencrypted, so a tunnel or other encrypted transport is required for remote use.
 
 ```sh
 ssh -N -L 19876:127.0.0.1:19876 render-box &
