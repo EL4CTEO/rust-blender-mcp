@@ -2305,6 +2305,24 @@ print('SEE', [(valid(n, 2), apart(W(n), [ramp(x) for x in X(n)]) < 1e-3, [(m.typ
     assert_eq!(rows[0]["most_influences"], 2, "{rows}");
     assert_eq!(rows[2]["modifier_added"], false, "{rows}");
 
+    // A body of one very thin triangle: the copy is still the ramp.
+    let sliver = r#"
+D.objects['Body'].name = 'Tube'
+me = D.meshes.new('Thin')
+me.from_pydata([(.5, 1e-7, .3), (0, 0, .1), (1, 0, .5)], [], [(0, 1, 2)])
+o = add('Body', me)
+for i, v in enumerate(me.vertices):
+    for b, w in ramp(v.co.x).items():
+        (o.vertex_groups.get(b) or o.vertex_groups.new(name=b)).add([i], w, 'REPLACE')
+o.modifiers.new('Armature', 'ARMATURE').object = D.objects['Rig']
+me = D.meshes.new('Line')
+me.from_pydata([(k / 50, 0, .1 + k * .008) for k in range(51)], [], [])
+add('Line', me)"#;
+    cloth(&mut mcp, sliver);
+    mcp.ok("object", fit(&["Line"], json!({"smooth_steps": 0})));
+    let code = "print('SEE', apart(W('Line'), [ramp(x) for x in X('Line')]) < 2e-3)";
+    assert_eq!(cloth(&mut mcp, code), "True");
+
     // Six bones on every vertex: the limit keeps the strongest.
     cloth(
         &mut mcp,
@@ -2337,8 +2355,24 @@ fn transfer_weights_smooths_across_seams() {
     );
     let raw = json!({"smooth_steps": 0});
     mcp.ok("object", fit(&["Raw", "Blender"], raw));
+    // Modifiers that are not read are named, those that are off are not.
+    cloth(
+        &mut mcp,
+        "for n in ('Body', 'Split'):\n    o = D.objects[n]\n    o.modifiers.new('Geo', 'NODES')\n    m = o.modifiers.new('Off', 'SMOOTH')\n    m.show_viewport = m.show_render = False",
+    );
     let out = mcp.ok("object", fit(&["Whole", "Split"], json!({})));
     assert_eq!(out.data["smooth_steps"], 10, "{}", out.data);
+    assert_eq!(out.data["body_modifiers_not_read"], json!(["Geo"]));
+    assert_eq!(
+        out.data["garments"][1]["modifiers_not_read"],
+        json!(["Geo"])
+    );
+    assert_eq!(
+        out.text.matches("read without modifiers Geo\n").count(),
+        2,
+        "{}",
+        out.text
+    );
     let seen = cloth(
         &mut mcp,
         r#"
@@ -2388,6 +2422,18 @@ fn transfer_weights_refuses_what_it_cannot_do_right() {
         ("body.modifiers[0].object = None", "body.modifiers[0].object = r", base.clone(), "'Body' needs one armature, it has none"),
         ("body.modifiers.new('B', 'ARMATURE').object = r2", "body.modifiers.remove(body.modifiers['B'])", base.clone(), "it has Rig, Rig2"),
         ("coat.modifiers.new('B', 'ARMATURE').object = r2", "coat.modifiers.clear()", base.clone(), "'Coat' follows Rig2"),
+        ("coat.modifiers.new('Arm', 'ARMATURE').object = r\ncoat.modifiers['Arm'].show_viewport = coat.modifiers['Arm'].show_render = False", "coat.modifiers['Arm'].show_render = True", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.modifiers['Arm'].use_vertex_groups = False", "coat.modifiers['Arm'].use_vertex_groups = True", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.vertex_groups.new(name='M')\ncoat.modifiers['Arm'].vertex_group = 'M'", "coat.modifiers['Arm'].vertex_group = ''", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.modifiers.new('B', 'ARMATURE').object = r", "coat.modifiers.clear()", base.clone(), "'Coat' follows Rig, Rig"),
+        ("body.modifiers[0].show_viewport = body.modifiers[0].show_render = False", "body.modifiers[0].show_viewport = True", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("body.modifiers[0].use_vertex_groups = False", "body.modifiers[0].use_vertex_groups = True", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("body.modifiers[0].vertex_group = 'A'", "body.modifiers[0].vertex_group = ''", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("coat.parent, coat.parent_type, coat.parent_bone = r, 'BONE', 'A'\ncoat.matrix_parent_inverse = (r.pose.bones['A'].matrix @ Matrix.Translation((0, 1, 0))).inverted()", "coat.parent = None", base.clone(), "'Coat' is parented to a bone"),
+        ("mode(r, 'EDIT')\nr.data.edit_bones['C'].tail.z = 1000\nmode(r, 'OBJECT')\nr.pose.bones['C'].rotation_quaternion = (1, .04, 0, 0)", "r.pose.bones['C'].rotation_quaternion = (1, 0, 0, 0)", base.clone(), "'Rig' is posed (bone 'C')"),
+        ("r.data.bones['D'].bbone_segments = 4\nr.pose.bones['D'].bbone_curveoutx = .5", "r.pose.bones['D'].bbone_curveoutx = 0", base.clone(), "'Rig' is posed (bone 'D')"),
+        ("r.pose.bones['D'].bbone_rollout = .5", "r.pose.bones['D'].bbone_rollout = 0", base.clone(), "'Rig' is posed (bone 'D')"),
+        ("r.pose.bones['D'].bbone_scaleout = (2, 1, 1)", "r.pose.bones['D'].bbone_scaleout = (1, 1, 1)", base.clone(), "'Rig' is posed (bone 'D')"),
         ("r.pose.bones['B'].location.x = .1", "r.data.pose_position = 'REST'", base.clone(), "'Rig' is posed (bone 'B')"),
         ("for b in BONES: r.data.bones[b].use_deform = False", "for b in BONES: r.data.bones[b].use_deform = True", base.clone(), "no face of 'Body' has weights"),
         ("add('Twin', coat.data)", "D.objects.remove(D.objects['Twin'])", base.clone(), "shares mesh"),
@@ -2397,11 +2443,13 @@ fn transfer_weights_refuses_what_it_cannot_do_right() {
         ("D.objects['Twin'].data = body.data", "D.objects['Twin'].data = coat.data.copy()", with(&["Twin"], "shared_policy", json!("edit_shared")), "give each its own mesh"),
         ("coat.shape_key_add(name='Basis')\ncoat.shape_key_add(name='Fat').value = 1", "coat.data.shape_keys.key_blocks['Fat'].value = 0", base.clone(), "'Coat' shows shape key 'Fat'"),
         ("body.shape_key_add(name='Basis')\nbody.shape_key_add(name='Fat').value = 1", "body.data.shape_keys.key_blocks['Fat'].mute = True", base.clone(), "'Body' shows shape key 'Fat'"),
+        ("coat.active_shape_key_index = 1\ncoat.show_only_shape_key = True", "coat.active_shape_key_index = 0", base.clone(), "'Coat' shows shape key 'Fat'"),
         ("coat.modifiers.new('Half', 'MIRROR')", "coat.modifiers.clear()", base.clone(), "modifier 'Half' of 'Coat'"),
         ("coat.location.y = 2", "coat.location.y = 0", base.clone(), "'Coat' is not on 'Body'"),
         ("coat.scale.z = 0", "coat.scale.z = -1", base.clone(), "scale of 'Coat'"),
         ("coat.data.vertices[3].co.x = math.nan", "coat.data.vertices[3].co.x = 0", base.clone(), "'Coat' has coordinates that are no numbers"),
         ("coat.vertex_groups.new(name='C').add([1, 2], .5, 'REPLACE')", "coat.vertex_groups['C'].remove([1, 2])", base.clone(), "'Coat' already has bone weights on 2 vertices"),
+        ("coat.vertex_groups.new(name='A').lock_weight = True", "coat.vertex_groups['A'].name = 'F'", base.clone(), "locked vertex group 'A'"),
         ("coat.vertex_groups['C'].add([1], .5, 'REPLACE')\ncoat.vertex_groups['C'].lock_weight = True", "coat.vertex_groups['C'].lock_weight = False", fit(&["Coat"], json!({"overwrite": true})), "locked vertex group 'C'"),
         (linked.as_str(), "coat.make_local()\ncoat.data.make_local()", fit(&["Coat"], json!({"overwrite": true})), "'Coat' is linked"),
     ];
