@@ -39,6 +39,7 @@ pub mod stage;
 pub mod stat;
 pub mod util;
 pub mod uv;
+pub mod weight_transfer;
 
 use crate::error::{OpErr, OpResult, invalid};
 use crate::px::{Px, bpy};
